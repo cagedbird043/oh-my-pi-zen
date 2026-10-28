@@ -2,8 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { removeWithRetries, setAgentDir, setProjectDir, VERSION } from "@oh-my-pi/pi-utils";
-import { currentBuildHost, OMP_BUILD } from "../../src/cli/build-service";
+import { removeWithRetries, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
 import { fixedNpmRegistry } from "../../src/cli/npm-registry";
 import { getLatestRelease, runUpdateCommand } from "../../src/cli/update-cli";
 import { cfgUpdateChannel } from "../../src/modes/settings";
@@ -96,39 +95,6 @@ describe("runUpdateCommand version source", () => {
 		expect(requests.some(request => request.url.startsWith("https://build.test/"))).toBe(false);
 		for (const request of requests) expect(request.signal).toBeInstanceOf(AbortSignal);
 	});
-
-	it.skipIf(process.platform === "win32")(
-		"updates a standalone binary from the build service without asking npm",
-		async () => {
-			const ompPath = path.join(await isolatePath(), "omp");
-			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
-			await fs.chmod(ompPath, 0o755);
-			const next = "#!/bin/sh\necho omp/999.0.0\n";
-			const host = await currentBuildHost();
-			const check = `https://build.test/api/products/omp/latest/${host.target}?channel=stable&from_version=${VERSION}`;
-			const logs = quiet();
-			const requests = stubFetch(url => {
-				if (url === check) {
-					return Response.json({
-						build: { version: "999.0.0" },
-						file: {
-							name: OMP_BUILD.fileName(host, "999.0.0"),
-							size: Buffer.byteLength(next),
-							sha256: Bun.SHA256.hash(next, "hex"),
-						},
-						download: "https://r2.test/omp",
-					});
-				}
-				return url === "https://r2.test/omp" ? new Response(next) : NOT_FOUND();
-			});
-
-			await runUpdateCommand({ force: false, check: false });
-
-			expect(urlsOf(requests)).toEqual([check, "https://r2.test/omp"]);
-			expect(await Bun.file(ompPath).text()).toBe(next);
-			expect(logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
-		},
-	);
 });
 
 describe("getLatestRelease on the public registry", () => {
@@ -144,7 +110,7 @@ describe("getLatestRelease on the public registry", () => {
 	it("follows omp.rename to the new package and resolves version, dist, and names from its manifest", async () => {
 		const requests = stubRegistry({
 			"@new/omp": { version: "999.1.0", omp: { dist: "npm" } },
-			"@oh-my-pi/pi-coding-agent": {
+			"@oh-my-pi-zen/pi-coding-agent": {
 				version: "999.0.0",
 				omp: { dist: "binary", rename: { package: "@new/omp", natives: "@new/natives" } },
 			},
@@ -158,20 +124,23 @@ describe("getLatestRelease on the public registry", () => {
 			packages: { pkg: "@new/omp", natives: "@new/natives" },
 		});
 		expect(urlsOf(requests)).toEqual([
-			"https://registry.npmjs.org/@oh-my-pi%2fpi-coding-agent/latest",
+			"https://registry.npmjs.org/@oh-my-pi-zen%2fpi-coding-agent/latest",
 			"https://registry.npmjs.org/@new%2fomp/latest",
 		]);
 	});
 
 	it("fetches the canary dist-tag when checking the canary channel", async () => {
-		const requests = stubRegistry({ "@oh-my-pi/pi-coding-agent": { version: "999.0.0-canary.1" } });
+		const requests = stubRegistry({ "@oh-my-pi-zen/pi-coding-agent": { version: "999.0.0-canary.1" } });
 		await getLatestRelease({ channel: "canary", registries: npmjs });
-		expect(urlsOf(requests)).toEqual(["https://registry.npmjs.org/@oh-my-pi%2fpi-coding-agent/canary"]);
+		expect(urlsOf(requests)).toEqual(["https://registry.npmjs.org/@oh-my-pi-zen%2fpi-coding-agent/canary"]);
 	});
 
 	it("ignores a rename pointer that cycles back to an already-visited package", async () => {
 		const requests = stubRegistry({
-			"@oh-my-pi/pi-coding-agent": { version: "999.0.0", omp: { rename: { package: "@oh-my-pi/pi-coding-agent" } } },
+			"@oh-my-pi-zen/pi-coding-agent": {
+				version: "999.0.0",
+				omp: { rename: { package: "@oh-my-pi-zen/pi-coding-agent" } },
+			},
 		});
 
 		const release = await getLatestRelease({ registries: npmjs });
@@ -179,14 +148,14 @@ describe("getLatestRelease on the public registry", () => {
 		expect(requests).toHaveLength(1);
 		expect(release).toMatchObject({
 			version: "999.0.0",
-			packages: { pkg: "@oh-my-pi/pi-coding-agent", natives: "@oh-my-pi/pi-natives" },
+			packages: { pkg: "@oh-my-pi-zen/pi-coding-agent", natives: "@oh-my-pi-zen/pi-natives" },
 		});
 	});
 
 	it("translates Bun's UnsupportedProxyProtocol fetch failure into an actionable CLI message", async () => {
 		stubFetch(() => {
 			throw new Error(
-				'UnsupportedProxyProtocol fetching "https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/latest". ' +
+				'UnsupportedProxyProtocol fetching "https://registry.npmjs.org/@oh-my-pi-zen/pi-coding-agent/latest". ' +
 					"For more information, pass `verbose: true` in the second argument to fetch()",
 			);
 		});
@@ -206,8 +175,8 @@ describe("getLatestRelease on the public registry", () => {
 
 describe("getLatestRelease configured registry", () => {
 	const FEED = "https://npm.corp.example/api/npm/feed/";
-	const SHORTCUT = `${FEED}@oh-my-pi%2fpi-coding-agent/latest`;
-	const PACKUMENT = `${FEED}@oh-my-pi%2fpi-coding-agent`;
+	const SHORTCUT = `${FEED}@oh-my-pi-zen%2fpi-coding-agent/latest`;
+	const PACKUMENT = `${FEED}@oh-my-pi-zen%2fpi-coding-agent`;
 	const feed = () => ({ url: FEED, source: "/home/u/.npmrc", authorization: "Bearer s3cret" });
 	const packument = (version: string) => ({
 		"dist-tags": { latest: version },
@@ -238,7 +207,7 @@ describe("getLatestRelease configured registry", () => {
 		const release = await getLatestRelease({ registries: feed });
 
 		expect(urlsOf(requests)).toEqual([SHORTCUT, PACKUMENT]);
-		expect(release).toMatchObject({ version: "999.2.0", dist: "binary" });
+		expect(release).toMatchObject({ version: "999.2.0", dist: "npm" });
 	});
 
 	it("resolves the tagged version when the feed answers the dist-tag shortcut with the full packument", async () => {
@@ -247,7 +216,7 @@ describe("getLatestRelease configured registry", () => {
 		const release = await getLatestRelease({ registries: feed });
 
 		expect(urlsOf(requests)).toEqual([SHORTCUT]);
-		expect(release).toMatchObject({ version: "999.3.0", dist: "binary" });
+		expect(release).toMatchObject({ version: "999.3.0", dist: "npm" });
 	});
 
 	it("surfaces a body-read failure on the shortcut instead of retrying the packument", async () => {

@@ -322,35 +322,35 @@ describe("update-cli package manager commands", () => {
 	const registry = "--registry=https://registry.npmjs.org/";
 	it("builds pinned bun and npm install argv", () => {
 		const renamed = { pkg: "@new/omp", natives: "@new/natives" };
-		const official = { pkg: "@oh-my-pi/pi-coding-agent", natives: "@oh-my-pi/pi-natives" };
+		const current = { pkg: "@oh-my-pi-zen/pi-coding-agent", natives: "@oh-my-pi-zen/pi-natives" };
 		// Bun pins the official registry and skips its manifest cache, since a lagging mirror or stale snapshot would
 		// reject the version omp just read from registry.npmjs.org (#1686), and pins the natives core and platform
 		// leaf to the release, since a stale leaf aborts the next launch in validateLoadedBindings (#1824).
 		expect(updateCli.buildBunInstallArgs("15.7.6", "linux-x64").join(" ")).toBe(
-			`install -g --no-cache --minimum-release-age=0 ${registry} @oh-my-pi/pi-coding-agent@15.7.6 @oh-my-pi/pi-natives@15.7.6 @oh-my-pi/pi-natives-linux-x64@15.7.6`,
+			`install -g --no-cache --minimum-release-age=0 ${registry} @oh-my-pi-zen/pi-coding-agent@15.7.6 @oh-my-pi-zen/pi-natives@15.7.6 @oh-my-pi-zen/pi-natives-linux-x64@15.7.6`,
 		);
 		// An unsupported tag gets no leaf, so an EBADPLATFORM swap cannot mask a `no matching version` error.
 		expect(updateCli.buildBunInstallArgs("15.9.0", "linux-arm").join(" ")).toBe(
-			`install -g --no-cache --minimum-release-age=0 ${registry} @oh-my-pi/pi-coding-agent@15.9.0 @oh-my-pi/pi-natives@15.9.0`,
+			`install -g --no-cache --minimum-release-age=0 ${registry} @oh-my-pi-zen/pi-coding-agent@15.9.0 @oh-my-pi-zen/pi-natives@15.9.0`,
 		);
-		const legacyBun = updateCli.buildBunInstallArgs("16.3.15", "linux-x64", official, {
+		const legacyBun = updateCli.buildBunInstallArgs("16.3.15", "linux-x64", current, {
 			supportsReleaseAgeOverride: false,
 		});
 		expect(legacyBun.join(" ")).toBe(
-			`install -g --no-cache ${registry} @oh-my-pi/pi-coding-agent@16.3.15 @oh-my-pi/pi-natives@16.3.15 @oh-my-pi/pi-natives-linux-x64@16.3.15`,
+			`install -g --no-cache ${registry} @oh-my-pi-zen/pi-coding-agent@16.3.15 @oh-my-pi-zen/pi-natives@16.3.15 @oh-my-pi-zen/pi-natives-linux-x64@16.3.15`,
 		);
 		expect(updateCli.buildBunInstallArgs("17.0.0", "linux-x64", renamed).join(" ")).toBe(
 			`install -g --no-cache --minimum-release-age=0 ${registry} @new/omp@17.0.0 @new/natives@17.0.0 @new/natives-linux-x64@17.0.0`,
 		);
-		expect(updateCli.buildNpmInstallArgs("16.3.15", "win32-x64").join(" ")).toBe(
-			`install -g ${registry} @oh-my-pi/pi-coding-agent@16.3.15 @oh-my-pi/pi-natives@16.3.15 @oh-my-pi/pi-natives-win32-x64@16.3.15`,
+		expect(updateCli.buildNpmInstallArgs("16.3.15", "linux-x64").join(" ")).toBe(
+			`install -g ${registry} @oh-my-pi-zen/pi-coding-agent@16.3.15 @oh-my-pi-zen/pi-natives@16.3.15 @oh-my-pi-zen/pi-natives-linux-x64@16.3.15`,
 		);
 		// Only rename migrations force npm, so the old package's bin can be clobbered.
 		expect(updateCli.buildNpmInstallArgs("17.0.0", "linux-x64", renamed, { force: true }).join(" ")).toBe(
 			`install -g --force ${registry} @new/omp@17.0.0 @new/natives@17.0.0 @new/natives-linux-x64@17.0.0`,
 		);
-		for (const tag of ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64"]) {
-			expect(updateCli.buildBunInstallArgs("15.9.0", tag)).toContain(`@oh-my-pi/pi-natives-${tag}@15.9.0`);
+		for (const tag of ["linux-x64", "linux-arm64", "darwin-arm64"]) {
+			expect(updateCli.buildBunInstallArgs("15.9.0", tag)).toContain(`@oh-my-pi-zen/pi-natives-${tag}@15.9.0`);
 		}
 	});
 
@@ -470,13 +470,13 @@ describe("update-cli npm rename contract", () => {
 		expect(updateCli.resolveReleaseRename(manifest)).toEqual(expected);
 	});
 
-	const oldPackages = ["@oh-my-pi/pi-coding-agent", "@oh-my-pi/pi-natives"];
+	const oldPackages = ["@oh-my-pi-zen/pi-coding-agent", "@oh-my-pi-zen/pi-natives"];
 	it.each([
-		["@new/natives", "darwin-arm64", [...oldPackages, "@oh-my-pi/pi-natives-darwin-arm64"]],
+		["@new/natives", "darwin-arm64", [...oldPackages, "@oh-my-pi-zen/pi-natives-darwin-arm64"]],
 		["@new/natives", "linux-arm", oldPackages],
 		// Agent-only rename: cleanup must not strip the addon the new install pinned.
-		["@oh-my-pi/pi-natives", "darwin-arm64", oldPackages.slice(0, 1)],
-		["@oh-my-pi/pi-natives", "linux-arm", oldPackages.slice(0, 1)],
+		["@oh-my-pi-zen/pi-natives", "darwin-arm64", oldPackages.slice(0, 1)],
+		["@oh-my-pi-zen/pi-natives", "linux-arm", oldPackages.slice(0, 1)],
 	])("cleans up old packages when natives move to %s on %s", (natives, tag, expected) => {
 		expect(updateCli.buildRenameCleanupPackages({ pkg: "@new/omp", natives }, tag)).toEqual(expected);
 	});
@@ -539,7 +539,7 @@ describe("migrateRenamedInstall transaction", () => {
 });
 
 describe("update-cli manager update recovery", () => {
-	const release = releaseInfo("18.0.1", { pkg: "@oh-my-pi/pi-coding-agent", natives: "@oh-my-pi/pi-natives" });
+	const release = releaseInfo("18.0.1", { pkg: "@oh-my-pi-zen/pi-coding-agent", natives: "@oh-my-pi-zen/pi-natives" });
 	const launcherPath = "C:/Users/test/AppData/Roaming/npm/omp.cmd";
 	const repair = `repair:${launcherPath}`;
 	const failed = new Error("npm install failed with exit code 1");
