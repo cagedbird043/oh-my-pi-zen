@@ -5,9 +5,10 @@
  * The room key lives only in the link fragment; the relay sees opaque bytes.
  * Sealed layout: `[12B IV][ciphertext+tag]`.
  */
-import { openText, sealText } from "@oh-my-pi/pi-utils/aes-gcm";
+import { openBytes, sealText } from "@oh-my-pi/pi-utils/aes-gcm";
 import { asStrictBytes } from "@oh-my-pi/pi-utils/bytes";
 import type { WireFrame } from "@oh-my-pi/pi-wire";
+import { decodeCollabPayload } from "@oh-my-pi/pi-wire/collab-compression";
 
 const AES_ALGORITHM = "AES-GCM";
 const KEY_LENGTH = 32;
@@ -31,5 +32,6 @@ export async function seal(key: CryptoKey, frame: WireFrame): Promise<Uint8Array
 
 /** Inverse of {@link seal}. Throws on auth failure or malformed input. */
 export async function open(key: CryptoKey, data: Uint8Array): Promise<WireFrame> {
-	return JSON.parse(await openText(key, data)) as WireFrame;
+	const plaintext = await openBytes(key, data);
+	return JSON.parse(await decodeCollabPayload(plaintext)) as WireFrame;
 }
