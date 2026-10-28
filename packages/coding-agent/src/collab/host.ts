@@ -15,6 +15,8 @@ import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type {
 	BusChannel,
+	CollabCapabilities,
+	TranscriptHistoryRequest,
 	CollabUiRequest,
 	CollabUiRequestDraft,
 	CollabUiResponseValue,
@@ -66,6 +68,7 @@ import {
 	serializeReplicatedEntry,
 	serializeReplicatedEvent,
 } from "./replication-shrink";
+import { selectTranscriptPage } from "./transcript-history";
 
 /** Events that change the footer state guests render. */
 const STATE_TRIGGER_EVENTS: Record<string, true> = {
@@ -619,9 +622,7 @@ export class CollabHost {
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
-				const bounded = serializeReplicatedEntry(
-					linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id)),
-				);
+				const bounded = serializeReplicatedEntry(this.#linkWireEntry(entry));
 				const shrunk = bounded.value;
 				if (shrunk.type === "custom_message" && shrunk.customType === COLLAB_ENTRY_OMITTED_CUSTOM_TYPE) {
 					// The live path also emits a guest-visible notice: guests only
@@ -895,7 +896,7 @@ export class CollabHost {
 		if (!this.#guestTrafficAllowed()) return;
 		switch (frame.t) {
 			case "hello":
-				this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer);
+				this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer, frame.capabilities);
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
@@ -918,7 +919,7 @@ export class CollabHost {
 				this.#handleAgentCmd(frame.cmd, frame.agentId, frame.text, fromPeer);
 				break;
 			case "fetch-transcript":
-				void this.#handleFetchTranscript(frame.reqId, frame.agentId, frame.fromByte, fromPeer);
+				void this.#handleFetchTranscript(frame.reqId, frame.agentId, frame.fromByte, fromPeer, frame.history);
 				break;
 			default:
 				logger.debug("collab host ignoring unexpected frame", { type: frame.t, fromPeer });
@@ -952,7 +953,16 @@ export class CollabHost {
 		return true;
 	}
 
-	#handleHello(name: string, proto: number, writeToken: string | undefined, fromPeer: number): void {
+	readonly #linkWireEntry = (entry: ReplicatedEntry): ReplicatedEntry =>
+		linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id));
+
+	#handleHello(
+		name: string,
+		proto: number,
+		writeToken: string | undefined,
+		fromPeer: number,
+		capabilities?: CollabCapabilities,
+	): void {
 		if (this.#ctx.session.isSessionTransitioning) {
 			this.#send({ t: "error", message: "Session transition in progress; join again when it completes" }, fromPeer);
 			return;
@@ -978,11 +988,12 @@ export class CollabHost {
 		// copy. Chunk frames are assembled from these strings only as the
 		// transport drains.
 		const snapshot = this.#ctx.sessionManager.snapshotForReplication();
-		const snapshotEntries = this.#serializeSnapshotEntries(
-			snapshot.entries
-				.filter(isWireSessionEntry)
-				.map(entry => linkToWireAncestors(entry, id => this.#ctx.sessionManager.getEntry(id))),
-		);
+		const entries = snapshot.entries.filter(isWireSessionEntry);
+		const page =
+			capabilities?.tail === true ? selectTranscriptPage(entries, entries.length, this.#linkWireEntry) : null;
+		const snapshotEntries = page ?? this.#serializeSnapshotEntries(entries.map(this.#linkWireEntry));
+		const compression = capabilities?.compression?.includes("deflate") ? "deflate" : undefined;
+		socket.setPeerCompression(fromPeer, compression !== undefined);
 		const state = this.#buildState();
 		const welcome = encodeFrame({
 			t: "welcome",
@@ -990,7 +1001,9 @@ export class CollabHost {
 			header: snapshot.header,
 			state,
 			agents: this.#snapshotAgents(),
-			entryCount: snapshotEntries.json.length,
+			entryCount: page ? entries.length : snapshotEntries.json.length,
+			snapshotStart: page?.start,
+			compression,
 			readOnly: canWrite ? undefined : true,
 		});
 		// Welcome, chunks and replayed asks are one queue entry: up to
@@ -1506,9 +1519,40 @@ export class CollabHost {
 	}
 
 	/** Incremental transcript read mirroring the hub's readFileIncremental contract. */
-	async #handleFetchTranscript(reqId: number, agentId: string, fromByte: number, fromPeer: number): Promise<void> {
+	async #handleFetchTranscript(
+		reqId: number,
+		agentId: string,
+		fromByte: number,
+		fromPeer: number,
+		history?: TranscriptHistoryRequest,
+	): Promise<void> {
 		const reply = (text: string, newSize: number, error?: string) =>
 			this.#send({ t: "transcript", reqId, text, newSize, error }, fromPeer);
+		if (history) {
+			try {
+				const entries = this.#ctx.sessionManager.snapshotForReplication().entries.filter(isWireSessionEntry);
+				if (entries[history.before]?.id !== history.beforeId)
+					throw new Error("transcript changed; rejoin to load history");
+				const page = selectTranscriptPage(entries, history.before, this.#linkWireEntry);
+				this.#send(
+					{
+						t: "transcript",
+						reqId,
+						text: "",
+						newSize: 0,
+						history: {
+							start: page.start,
+							before: page.before,
+							entries: page.json.map(json => JSON.parse(json) as WireSessionEntry),
+						},
+					},
+					fromPeer,
+				);
+			} catch (error) {
+				reply("", fromByte, String(error));
+			}
+			return;
+		}
 		const ref = AgentRegistry.global().get(agentId);
 		if (!ref?.sessionFile || ref.kind === "advisor") {
 			reply("", fromByte, "no transcript available");
