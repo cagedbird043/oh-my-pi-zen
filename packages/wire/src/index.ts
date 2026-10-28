@@ -397,6 +397,24 @@ export interface TranscriptFileIdentity {
 	birthtimeNs?: string;
 }
 
+/** Optional v3 extensions; absence preserves full, uncompressed snapshots. */
+export interface CollabCapabilities {
+	tail?: boolean;
+	compression?: "deflate"[];
+}
+
+export interface TranscriptHistoryRequest {
+	before: number;
+	/** Identity at the exclusive boundary, to detect a replaced transcript. */
+	beforeId: string;
+}
+
+export interface TranscriptHistoryPage {
+	start: number;
+	before: number;
+	entries: SessionEntry[];
+}
+
 export type GuestFrame =
 	| {
 			t: "hello";
@@ -408,6 +426,7 @@ export type GuestFrame =
 			 * read-only and rejects their mutating frames.
 			 */
 			writeToken?: string;
+			capabilities?: CollabCapabilities;
 	  }
 	/** `followUp`: wait for the running turn to finish instead of steering it (the TUI's Ctrl+Enter). */
 	| { t: "prompt"; text: string; images?: ImageContent[]; followUp?: true }
@@ -423,6 +442,7 @@ export type GuestFrame =
 	 * it. When the transcript is now another file, the host answers `text: ""`, `newSize: 0`.
 	 * `atRecordStart`: a whole record the guest read ends right before `fromByte`. The host answers the
 	 * same way when none ends there any more (the transcript was rewritten).
+	 * `history`: request an earlier main-session snapshot page instead of reading a transcript file.
 	 */
 	| {
 			t: "fetch-transcript";
@@ -431,6 +451,7 @@ export type GuestFrame =
 			fromByte: number;
 			atRecordStart?: true;
 			file?: TranscriptFileIdentity;
+			history?: TranscriptHistoryRequest;
 	  };
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
@@ -450,6 +471,9 @@ export type HostFrame =
 			 * with `final: true`).
 			 */
 			entryCount: number;
+			/** Total entries and exclusive start of a negotiated tail snapshot. */
+			snapshotStart?: number;
+			compression?: "deflate";
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
 	  }
@@ -471,8 +495,17 @@ export type HostFrame =
 	/**
 	 * Targeted reply to fetch-transcript; `text` is decoded JSONL from `fromByte`, `newSize` the next offset base.
 	 * `file`: the identity of the file read, absent on an error or a start-over.
+	 * `history`: a page of the main session replica, with no file identity.
 	 */
-	| { t: "transcript"; reqId: number; text: string; newSize: number; error?: string; file?: TranscriptFileIdentity }
+	| {
+			t: "transcript";
+			reqId: number;
+			text: string;
+			newSize: number;
+			error?: string;
+			file?: TranscriptFileIdentity;
+			history?: TranscriptHistoryPage;
+	  }
 	| { t: "bye"; reason: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true };
@@ -491,6 +524,9 @@ export type WireFrame = GuestFrame | HostFrame;
  *   answered by the `ui-response` guest frame. Guests that predate the
  *   grammar would silently drop `ui-request` (asks hang forever on the
  *   host), so they must be rejected at hello.
+ * Optional v3 capabilities negotiate tail snapshots/history on fetch-transcript
+ * and deflate payloads inside the seal. They do not raise the minimum version:
+ * peers omitting them retain the full JSON snapshot, including old v3 clients.
  */
 export const COLLAB_PROTO = 3;
 
