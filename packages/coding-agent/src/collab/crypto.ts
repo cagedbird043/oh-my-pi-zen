@@ -5,8 +5,9 @@
  * Sealed layout: `[12B IV][ciphertext+tag]`.
  */
 import { asStrictBytes } from "@oh-my-pi/pi-utils";
-import { openText, sealText } from "@oh-my-pi/pi-utils/aes-gcm";
+import { openBytes, sealBytes } from "@oh-my-pi/pi-utils/aes-gcm";
 import { ROOM_KEY_BYTES, WRITE_TOKEN_BYTES } from "@oh-my-pi/pi-wire";
+import { decodeCollabPayload, encodeCollabPayload } from "@oh-my-pi/pi-wire/collab-compression";
 import type { CollabFrame } from "./protocol";
 
 const AES_ALGORITHM = "AES-GCM";
@@ -31,10 +32,14 @@ export function importRoomKey(raw: Uint8Array): Promise<CryptoKey> {
 }
 
 export async function seal(key: CryptoKey, frame: CollabFrame): Promise<Uint8Array> {
-	return sealText(key, JSON.stringify(frame));
+	return sealSerialized(key, JSON.stringify(frame));
+}
+
+export async function sealSerialized(key: CryptoKey, frame: string, deflate = false): Promise<Uint8Array> {
+	return sealBytes(key, await encodeCollabPayload(frame, deflate));
 }
 
 /** Inverse of {@link seal}. Throws on auth failure or malformed input. */
 export async function open(key: CryptoKey, data: Uint8Array): Promise<CollabFrame> {
-	return JSON.parse(await openText(key, data)) as CollabFrame;
+	return JSON.parse(await decodeCollabPayload(await openBytes(key, data))) as CollabFrame;
 }
