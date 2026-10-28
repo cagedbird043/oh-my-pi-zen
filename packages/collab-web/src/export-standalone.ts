@@ -1,4 +1,4 @@
-/** React tool cards and session traces included by the hosted export viewer generator. */
+/** React tool cards and session traces included by the self-contained export viewer. */
 import "@oh-my-pi/pi-utils/bun/polyfill";
 import "./tool-render/standalone";
 import "./trace-render/standalone";
