@@ -54,10 +54,11 @@ import {
 
 import { cfgUpdateChannel } from "../modes/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { ZEN_NATIVE_TAGS, ZEN_RELEASE_DIST, ZEN_NATIVES_PACKAGE, ZEN_PACKAGE, zenUpdateTarget } from "./zen-update";
 
 export { isSourceCheckout };
 
-const PACKAGE = "@oh-my-pi/pi-coding-agent";
+const PACKAGE = ZEN_PACKAGE;
 const HOMEBREW_FORMULA = "can1357/tap/omp";
 const MISE_TOOL = "github:can1357/oh-my-pi";
 const NIX_STORE_DIR = "/nix/store";
@@ -70,7 +71,7 @@ const UPDATE_PROBE_TIMEOUT_MS = 10_000;
  * disk; see {@link buildBunInstallArgs} for why this must be installed
  * explicitly rather than inherited as a transitive dependency.
  */
-const NATIVES_PACKAGE = "@oh-my-pi/pi-natives";
+const NATIVES_PACKAGE = ZEN_NATIVES_PACKAGE;
 
 /**
  * Platform tags the release pipeline publishes as
@@ -79,14 +80,7 @@ const NATIVES_PACKAGE = "@oh-my-pi/pi-natives";
  * `packages/natives/scripts/gen-npm-packages.ts`; kept here as the local
  * source of truth so the update path stays free of cross-package imports.
  */
-const SUPPORTED_NATIVE_TAGS: ReadonlySet<string> = new Set([
-	"linux-x64",
-	"linux-arm64",
-	"darwin-x64",
-	"darwin-arm64",
-	"win32-x64",
-	"win32-arm64",
-]);
+const SUPPORTED_NATIVE_TAGS: ReadonlySet<string> = ZEN_NATIVE_TAGS;
 
 function currentNativeTag(): string {
 	return `${process.platform}-${process.arch}`;
@@ -729,7 +723,7 @@ export async function getLatestRelease(
 	return {
 		tag: `v${latest.version}`,
 		version: latest.version,
-		dist: resolveReleaseDist(latest.manifest),
+		dist: ZEN_RELEASE_DIST,
 		packages,
 		registry: registry.url,
 	};
@@ -2461,6 +2455,7 @@ export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutco
 		} catch (err) {
 			targetError = err;
 		}
+		target = zenUpdateTarget(target);
 		if (target?.method === "binary") return await runBinaryUpdate(target, targetError, request);
 		if (!target && isCompiledBinary()) return await runBinaryUpdate(undefined, targetError, request);
 		return await runManagedUpdate(target, targetError, request);
