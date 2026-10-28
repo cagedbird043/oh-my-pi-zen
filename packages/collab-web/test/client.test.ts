@@ -34,6 +34,7 @@ const WELCOME = {
 	header: { type: "session", id: "s1", timestamp: TIMESTAMP, cwd: "/work" },
 } satisfies HostFrame;
 const REJOIN = { t: "error", message: "rejoin to resync", resync: true } as const;
+const TAIL_HELLO = { t: "hello", capabilities: { tail: true, compression: ["deflate"] } } as const;
 const TOOL = { toolCallId: "tc1", toolName: "bash", args: { command: "ls" } };
 const FIRST = userEntry("first");
 const SECOND = userEntry("second");
@@ -50,7 +51,10 @@ function guest(live = true, entries: SessionEntry[] = []) {
 	clients.push(client);
 	const apply = client.applyFrameForTest.bind(client);
 	const snap = () => client.getSnapshot();
-	const welcome = (entryCount = 0, readOnly?: boolean) => apply({ ...WELCOME, entryCount, readOnly });
+	const welcome = (
+		entryCount = 0,
+		options?: Pick<Extract<HostFrame, { t: "welcome" }>, "readOnly" | "snapshotStart">,
+	) => apply({ ...WELCOME, entryCount, ...options });
 	const chunk = (entries: SessionEntry[], final = true) => apply({ t: "snapshot-chunk", entries, final });
 	const event = (event: Event, flush = true) => apply({ t: "event", event }, { flush });
 	const entry = (entry: SessionEntry) => apply({ t: "entry", entry });
@@ -86,7 +90,7 @@ it("keeps existing entries visible during resync and appends queued live entries
 	expect(snap().readOnly).toBe(false);
 	const reply = textMessage("hello");
 	const live = message("reply", reply);
-	welcome(2, true);
+	welcome(2, { readOnly: true });
 	chunk([FIRST], false);
 	event({ type: "message_end", message: reply });
 	entry(live);
@@ -264,10 +268,11 @@ it("surfaces notices for live errors and failed retries before ending on bye", (
 });
 
 it("rejoins at most three times, ignoring repeats while awaiting a welcome", () => {
-	const { hellos } = captureSent();
+	const { sent, hellos } = captureSent();
 	const { apply, snap, welcome } = guest();
 	for (let i = 1; i <= 3; i++) {
 		apply(REJOIN);
+		expect(sent.at(-1)).toMatchObject(TAIL_HELLO);
 		expect(snap().phase).toBe("reconnecting");
 		apply(REJOIN);
 		expect(hellos()).toBe(i);
@@ -281,7 +286,7 @@ it("rejoins at most three times, ignoring repeats while awaiting a welcome", () 
 
 it.each(["rejoin", "reconnect"])("repeats hello if a %s welcome never arrives", mode => {
 	vi.useFakeTimers();
-	const { hellos, open } = captureSent();
+	const { sent, hellos, open } = captureSent();
 	const { client, apply, snap } = guest();
 	if (mode === "rejoin") apply(REJOIN);
 	else {
@@ -291,6 +296,7 @@ it.each(["rejoin", "reconnect"])("repeats hello if a %s welcome never arrives", 
 	expect(hellos()).toBe(1);
 	vi.advanceTimersByTime(30_000);
 	expect(hellos()).toBe(2);
+	expect(sent.at(-1)).toMatchObject(TAIL_HELLO);
 	expect(snap().phase).toBe("reconnecting");
 });
 
@@ -341,6 +347,65 @@ it("reuses published entries on non-entry frames but not when a new entry lands"
 	entry(FIRST);
 	expect(snap().entries).not.toBe(before.entries);
 	expect(snap().entries).toEqual([FIRST]);
+});
+
+it("publishes a tail once, prepends one history page and preserves concurrent live entries", () => {
+	const { sent } = captureSent();
+	const { client, apply, snap, welcome, chunk, entry } = guest(false);
+	const third = userEntry("third");
+	const live = userEntry("live");
+	welcome(3, { snapshotStart: 1 });
+	chunk([SECOND], false);
+	expect(snap()).toMatchObject({ entries: [], loading: { received: 1, total: 2 } });
+	chunk([third]);
+	expect(snap()).toMatchObject({ phase: "live", entries: [SECOND, third] });
+
+	client.loadEarlier();
+	client.loadEarlier();
+	expect(sent).toEqual([
+		{ t: "fetch-transcript", reqId: 1, agentId: "", fromByte: 0, history: { before: 1, beforeId: SECOND.id } },
+	]);
+	entry(live);
+	apply({
+		t: "transcript",
+		reqId: 1,
+		text: "",
+		newSize: 0,
+		history: { start: 0, before: 1, entries: [FIRST] },
+	});
+	expect(snap()).toMatchObject({
+		entries: [FIRST, SECOND, third, live],
+		history: { remaining: 0, loading: false, error: null },
+	});
+	client.loadEarlier();
+	expect(sent).toHaveLength(1);
+});
+
+it("times out a history request without losing the visible tail, and ignores a stale reply after re-welcome", () => {
+	vi.useFakeTimers();
+	const { sent } = captureSent();
+	const { client, apply, snap, welcome, chunk } = guest(false);
+	welcome(2, { snapshotStart: 1 });
+	chunk([SECOND]);
+	client.loadEarlier();
+	vi.advanceTimersByTime(30_001);
+	expect(snap().history.loading).toBe(false);
+	expect(snap().history.error).toContain("timed out");
+	expect(snap().entries).toEqual([SECOND]);
+
+	client.loadEarlier();
+	expect(sent).toHaveLength(2);
+	welcome(2, { snapshotStart: 1 });
+	chunk([SECOND]);
+	apply({
+		t: "transcript",
+		reqId: 2,
+		text: "",
+		newSize: 0,
+		history: { start: 0, before: 1, entries: [FIRST] },
+	});
+	vi.advanceTimersByTime(30_001);
+	expect(snap()).toMatchObject({ entries: [SECOND], history: { remaining: 1, loading: false, error: null } });
 });
 
 it("includes prompt images in the wire frame and omits an empty list", () => {
