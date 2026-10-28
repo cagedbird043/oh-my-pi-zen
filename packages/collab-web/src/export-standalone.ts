@@ -1,4 +1,4 @@
-/** React tool cards and session traces included by the hosted export viewer generator. */
+/** React tool cards and session traces included by the self-contained export viewer. */
 import "./tool-render/standalone";
 import "./trace-render/standalone";
 import { compactionEntryLabel } from "../../coding-agent/src/session/compaction/transcript-label";
