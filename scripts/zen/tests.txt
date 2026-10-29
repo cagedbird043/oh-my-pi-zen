@@ -47,3 +47,4 @@ packages/coding-agent/test/modes/controllers/session-selector-delete.test.ts
 packages/coding-agent/test/modes/components/session-selector-current.test.ts
 packages/coding-agent/test/modes/components/session-selector-complete.test.ts
 packages/coding-agent/test/ui/overlays/pickers/session-selector-preview.test.tsx
+packages/coding-agent/test/interactive-click-focus.test.ts
