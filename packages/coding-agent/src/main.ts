@@ -150,7 +150,8 @@ import { cfgTelemetryOtlpExportEnabled } from "./telemetry-settings";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { automaticThinkingLevel, concreteThinkingLevel, parseConfiguredThinkingLevel } from "./thinking/levels";
 import type { LspStartupServerInfo } from "./tools";
-import { getChangelogPath, readLastChangelogVersion, resolveStartupChangelogForDisplay } from "./utils/changelog";
+import { getChangelogPath, readLastChangelogVersion } from "./utils/changelog";
+import { resolveZenStartupChangelogForDisplay } from "./utils/zen-changelog";
 import { EventBus } from "./utils/event-bus";
 import { resolveFirstLaunchPythonEvalWarning } from "./eval/startup-warning";
 import { CliUsageError } from "./cli/usage-error";
@@ -3016,7 +3017,7 @@ export async function runRootCommand(
 			const startDeferredStartupWork = (interactive: InteractiveMode): void => {
 				startDeferredInteractiveWork?.();
 				if (showsStartupChangelog) {
-					void resolveStartupChangelogForDisplay({
+					void resolveZenStartupChangelogForDisplay({
 						mode: cfgStartupChangelogMode.get(settingsInstance),
 						currentVersion: VERSION,
 						lastVersion: lastChangelogVersion,
