@@ -349,7 +349,9 @@ import {
 	resumeComputerTurnForOwner,
 	resumeComputerUseForOwner,
 	revokeComputerControlForOwner,
+	takeAgentDesktopClosedNotice,
 } from "../tools/computer/owner-state";
+import agentDesktopClosedNotice from "../prompts/tools/computer-agent-desktop-closed.md" with { type: "text" };
 import { isAutoQaEnabled } from "../tools/report-tool-issue";
 import {
 	buildResolveReminderMessage,
@@ -12620,6 +12622,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
 			const imageDescriptionNotice = this.#takeImageDescriptionNotice();
+			const desktopNotice =
+				isUserQueuedMessage(message) && takeAgentDesktopClosedNotice(this.#eval.getKernelOwnerId())
+					? {
+							role: "custom" as const,
+							customType: "agent-desktop-closed",
+							content: agentDesktopClosedNotice,
+							attribution: "agent" as const,
+							display: false,
+							timestamp: Date.now(),
+						}
+					: undefined;
 			if (
 				toolCommandMountNotice ||
 				toolRosterNotice ||
@@ -12627,7 +12640,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				mcpInstructionsNotice ||
 				sessionAgentNotice ||
 				skillNotice ||
-				imageDescriptionNotice
+				imageDescriptionNotice ||
+				desktopNotice
 			) {
 				messages.splice(
 					toolCommandMountNoticeIndex,
@@ -12638,6 +12652,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
 					...(imageDescriptionNotice ? [imageDescriptionNotice] : []),
+					...(desktopNotice ? [desktopNotice] : []),
 					// Last, adjacent to the prompt's preludes: a session-agent notice is a typed
 					// companion a rewind takes with the prompt, and the cut must not take the
 					// session notices above it along.

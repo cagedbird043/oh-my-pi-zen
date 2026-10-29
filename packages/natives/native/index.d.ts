@@ -162,6 +162,8 @@ export declare class DesktopSession {
   captureViewer(bindingId: string, target: string, observationId: string, caps?: CaptureCaps | undefined | null): Promise<DesktopCapture>
   revokeViewer(bindingId: string): Promise<undefined>
   constructor(options?: DesktopSessionOptions | undefined | null)
+  /** Version of the explicit `KWin` session options understood by this addon. */
+  static kwinSessionOptionsVersion(): number
   /**
    * Asks the worker when it is idle, so permissions are read live. While
    * another operation holds the worker, answers from the snapshot of the
@@ -248,7 +250,11 @@ export declare class DesktopSession {
   scroll(target: string, x: number, y: number, dx: number, dy: number, opts?: PointerOptions | undefined | null): Promise<DesktopFocusReturn | undefined | null>
   typeText(target: string, text: string, opts?: PointerOptions | undefined | null): Promise<DesktopTypeResult>
   keyChord(target: string, keys: Array<string>, opts?: PointerOptions | undefined | null): Promise<DesktopFocusReturn | undefined | null>
-  raiseWindow(windowId: string): Promise<undefined>
+  /**
+   * With `expected_active`, raise only if that window is still active in
+   * the same compositor transaction (`KWin` focus restoration).
+   */
+  raiseWindow(windowId: string, expectedActive?: string | undefined | null): Promise<undefined>
   axSnapshot(target: string, opts?: AxSnapshotOptions | undefined | null): Promise<AxSnapshot>
   /**
    * Elements of `target` matching `query`, with whether the search read the
@@ -1060,6 +1066,10 @@ export declare class RunTrace {
   presentAsync(options: ShellVizOptions): Promise<string>
 }
 
+export declare class SessionBusBridge {
+  stop(): void
+}
+
 /** Persistent embedded bash engine shell session. */
 export declare class Shell {
   /**
@@ -1634,6 +1644,9 @@ export interface Application {
   path: string
   running: boolean
   pid?: number
+  /** Linux desktop-entry browser classification and resolved Exec program. */
+  webBrowser?: boolean
+  executable?: string
 }
 
 /**
@@ -2558,7 +2571,7 @@ export interface DesktopFeedOptions {
 /**
  * Where focus ended after a takeover input call.
  *
- * Input calls resolve to it on macOS, Windows and X11 when they took over, as
+ * Input calls resolve to it on macOS, Windows, `KWin` and X11 when they took over, as
  * the window server (on X11, the window manager's active window) reports it;
  * an X11 window manager that names no active window, other backends and
  * background delivery resolve to `null`.
@@ -2720,6 +2733,13 @@ export interface DesktopScreenState {
 export interface DesktopSessionOptions {
   display?: string
   /**
+   * Explicit `KWin` session bus; connection errors never fall back to the
+   * host.
+   */
+  kwinBusAddress?: string
+  /** Wayland socket belonging to the selected `KWin` session. */
+  waylandDisplay?: string
+  /**
    * Sessions created with the same key share one physical-Escape stop
    * count, which `desktopEscapeStops` reads after they close.
    */
@@ -2763,9 +2783,9 @@ export interface DesktopViewerBinding {
 export interface DesktopWindow {
   /**
    * Backend-defined opaque window id, valid as a capture target while the
-   * window lives. Numeric on X11/Win32/macOS; a composite AT-SPI string on
-   * Wayland (e.g. `atspi::1.31:/org/a11y/atspi/accessible/1`). Never parse
-   * it.
+   * window lives. Numeric on X11/Win32/macOS; `kwin:{uuid}` on `KWin`;
+   * otherwise a composite AT-SPI string on Wayland (e.g.
+   * `atspi::1.31:/org/a11y/atspi/accessible/1`). Never parse it.
    */
   id: string
   /** Window title; may be empty for untitled windows. */
@@ -2780,6 +2800,8 @@ export interface DesktopWindow {
   height: number
   /** Whether the window currently holds input focus. */
   focused: boolean
+  /** Whether `KWin` has minimized this window; absent on other backends. */
+  minimized?: boolean
 }
 
 /**
@@ -4554,9 +4576,10 @@ export declare function normalizePtyDimensions(cols: number, rows: number): PtyD
 export declare function notebookToEditableText(json: string, displayPath: string): string
 
 /**
- * An opened application: its [`Application`] fields and the window it
- * shows. On macOS `window` is its frontmost window once one is on screen;
- * other platforms report none.
+ * An opened application and the window it shows.
+ *
+ * macOS returns its frontmost window; `KWin` returns an existing or newly
+ * launched matching window once it appears (within three seconds).
  */
 export interface OpenedApplication {
   id: string
@@ -6110,6 +6133,8 @@ export interface SpellingRange {
   /** UTF-16 length of the misspelled span. */
   length: number
 }
+
+export declare function startSessionBusBridge(privateAddress: string, names: Array<string>): SessionBusBridge
 
 /**
  * Start reading the stdin console's input in batches, `callback` hearing each.
