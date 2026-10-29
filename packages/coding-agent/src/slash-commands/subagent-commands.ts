@@ -37,6 +37,7 @@ const SUBAGENT_COMMANDS: Readonly<Record<string, (args: string) => boolean>> = {
 		return !verb || (verb === "full" && !rest);
 	},
 	model: anyArgs,
+	redraw: anyArgs,
 	retry: anyArgs,
 	switch: anyArgs,
 	usage: args => {
