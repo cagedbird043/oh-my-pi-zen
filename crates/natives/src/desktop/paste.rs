@@ -321,15 +321,16 @@ mod tests {
 	fn cancellation_or_target_mismatch_discards_prepared_offer_unsent() {
 		use crate::desktop::control::CancellationSource;
 		let target = DesktopWindow {
-			id:      "1".into(),
-			app:     "editor".into(),
-			title:   "Document".into(),
-			pid:     Some(7),
-			x:       0,
-			y:       0,
-			width:   100,
-			height:  100,
-			focused: true,
+			minimized: None,
+			id:        "1".into(),
+			app:       "editor".into(),
+			title:     "Document".into(),
+			pid:       Some(7),
+			x:         0,
+			y:         0,
+			width:     100,
+			height:    100,
+			focused:   true,
 		};
 		let sibling = DesktopWindow { id: "2".into(), ..target.clone() };
 		let mut live = vec![sibling];

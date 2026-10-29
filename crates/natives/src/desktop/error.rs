@@ -57,13 +57,21 @@ impl ErrorCode {
 
 #[derive(Debug, Clone)]
 pub struct DesktopError {
-	pub code:    ErrorCode,
-	pub message: String,
+	pub code:                  ErrorCode,
+	pub message:               String,
+	/// Set only by the failing input preflight, never by diagnostic text.
+	#[cfg(target_os = "linux")]
+	pub(crate) input_not_sent: bool,
 }
 
 impl DesktopError {
 	pub(crate) fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-		Self { code, message: message.into() }
+		Self {
+			code,
+			message: message.into(),
+			#[cfg(target_os = "linux")]
+			input_not_sent: false,
+		}
 	}
 
 	pub(crate) fn permission_denied(message: impl Into<String>) -> Self {
@@ -78,11 +86,16 @@ impl DesktopError {
 		Self::new(ErrorCode::InputFailed, message)
 	}
 
+	#[cfg(target_os = "linux")]
+	pub(crate) fn input_preflight_failed(message: impl Into<String>) -> Self {
+		Self { input_not_sent: true, ..Self::input_failed(message) }
+	}
+
 	pub(crate) fn input_busy(message: impl Into<String>) -> Self {
 		Self::new(ErrorCode::InputBusy, message)
 	}
 
-	#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+	#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 	pub(crate) fn user_intervened(message: impl Into<String>) -> Self {
 		Self::new(ErrorCode::UserIntervened, message)
 	}

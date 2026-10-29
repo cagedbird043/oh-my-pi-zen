@@ -13,6 +13,9 @@ import screenStateTemplate from "../../prompts/tools/computer-screen-state.md" w
 import type { CursorAppearance } from "../cursor-appearance";
 
 export { COMPUTER_WORKER_ARG } from "../../cli/worker-selectors";
+import type { AgentDesktopResources, AgentDesktopState } from "./agent-desktop";
+
+export type ComputerCapabilities = DesktopCapabilities & { agentDesktop?: boolean; agentDesktopGeneration?: string };
 
 /** Frozen run settings transferred from the host session to the worker. */
 export interface ComputerSessionSnapshot {
@@ -35,6 +38,8 @@ export interface ComputerSessionSnapshot {
 	 * `release-display` rather than for the native grace period after its last request.
 	 */
 	displayTurn?: number;
+	agentDesktop?: boolean;
+	agentDesktopGeneration?: string;
 }
 
 /**
@@ -82,6 +87,7 @@ export type ComputerWorkerInbound =
 			escape: ComputerEscapeScope;
 	  }
 	| { type: "capabilities"; id: string; session: ComputerSessionSnapshot; escape: ComputerEscapeScope }
+	| { type: "agent-desktop"; id: string; command: "start" | "stop" | "toggle"; expectedGeneration?: string }
 	| { type: "abort"; id: string }
 	| { type: "revoke-control"; id: string; preserveCanvas: boolean }
 	/** Agent turn `turn` ended: let the display sleep now, keeping every other piece of session state. */
@@ -114,7 +120,7 @@ export interface ComputerRunOk {
 	displays: Array<TextContent | ImageContent>;
 	returnValue: unknown;
 	screenshots: ComputerScreenshot[];
-	capabilities?: DesktopCapabilities;
+	capabilities?: ComputerCapabilities;
 }
 
 /** Supervisor result: successful output, or partial output with `error` describing the failed run. */
@@ -192,12 +198,16 @@ export interface RunErrorPayload {
 /** Events emitted by the persistent computer worker. */
 export type ComputerWorkerOutbound =
 	| { type: "ready" }
-	| { type: "session-opened"; agentCursor: boolean }
+	| { type: "session-opened"; agentCursor: boolean; agentDesktop?: boolean }
+	| { type: "agent-desktop"; id: string; ok: true; state: AgentDesktopState }
+	| { type: "agent-desktop"; id: string; ok: false; error: RunErrorPayload }
+	| { type: "agent-desktop-resources"; resources: AgentDesktopResources }
+	| { type: "agent-desktop-state"; state: AgentDesktopState; closedByUser?: boolean }
 	| { type: "control-revoked"; id: string }
 	| { type: "pong"; id: string }
 	| { type: "result"; id: string; ok: true; payload: ComputerRunOk }
 	| { type: "result"; id: string; ok: false; error: RunErrorPayload; output?: ComputerRunOk }
-	| { type: "capabilities"; id: string; ok: true; capabilities: DesktopCapabilities }
+	| { type: "capabilities"; id: string; ok: true; capabilities: ComputerCapabilities }
 	| { type: "capabilities"; id: string; ok: false; error: RunErrorPayload }
 	| { type: "tool-call"; id: string; runId: string; name: string; args: unknown }
 	| {
