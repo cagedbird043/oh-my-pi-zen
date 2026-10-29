@@ -10,6 +10,7 @@ import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { computerApproval, createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer";
+import { AgentDesktop } from "@oh-my-pi/pi-coding-agent/tools/computer/agent-desktop";
 import { isReadOnlyComputerCall, renderComputerCall } from "@oh-my-pi/pi-coding-agent/tools/computer/call";
 import {
 	type ComputerSessionSnapshot,
@@ -2100,13 +2101,78 @@ describe("computer worker round trips", () => {
 			await release.promise;
 			return new FakeNativeSession();
 		});
-		const run = startRun(transport, "42", { readOnly: true });
+		const expected = { ...capabilities, agentDesktop: expect.any(Boolean) };
 		transport.inbound({ type: "capabilities", id: "race-caps", session: snapshot(true), escape: escapeScope() });
+		const run = startRun(transport, "42", { readOnly: true });
 		release.resolve();
-		expect((await run).ok).toBe(true);
+		expect(payloadOf(await run).capabilities).toEqual(expected);
 		const reply = await transport.next("capabilities", message => message.id === "race-caps");
-		expect(reply.ok && reply.capabilities).toEqual(capabilities);
+		expect(reply.ok && reply.capabilities).toEqual(expected);
 		expect(creations).toBe(1);
+	});
+
+	it("routes isolated runs to their own windows, clipboard, and running app inventory", async () => {
+		class IsolatedDesktop extends AgentDesktop {
+			clipboard = "";
+			override async start() {
+				return { kwinBusAddress: "isolated-bus", waylandDisplay: "isolated-display" };
+			}
+			override async stop() {}
+			override rememberWindows() {}
+			override async clipboardRead() {
+				return this.clipboard;
+			}
+			override async clipboardWrite(text: string) {
+				this.clipboard = text;
+			}
+		}
+		const host = new FakeNativeSession();
+		const isolated = new FakeNativeSession();
+		isolated.listWindows = async () => [{ ...windowFixture, app: "test.editor", pid: 456 }];
+		const hostRead = vi.spyOn(clipboard, "readTextFromClipboard").mockResolvedValue("host");
+		const hostWrite = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
+		const transport = new MemoryTransport();
+		new ComputerWorkerCore(
+			transport,
+			options => (options.kwinBusAddress === "isolated-bus" ? isolated : host),
+			(changed, closed) => new IsolatedDesktop(changed, closed),
+		);
+		cleanups.push(async () => {
+			transport.inbound({ type: "close" });
+			await transport.next("closed");
+		});
+		payloadOf(await startRun(transport, 'globalThis.hostWindow = await desktop.window("42");'));
+		const session: ComputerSessionSnapshot = { ...snapshot(), agentDesktop: true };
+		transport.inbound({ type: "capabilities", id: "isolated-caps", session, escape: escapeScope() });
+		const reply = await transport.next("capabilities", message => message.id === "isolated-caps");
+		if (!reply.ok || !reply.capabilities.agentDesktopGeneration)
+			throw new Error("Missing isolated desktop generation");
+		session.agentDesktopGeneration = reply.capabilities.agentDesktopGeneration;
+		const run = (code: string) => startRun(transport, code, { session });
+		const result = await run(`
+			await desktop.clipboard.write("isolated");
+			const text = await desktop.clipboard.read();
+			const window = await desktop.window("42");
+			globalThis.isolatedWindow = window;
+			await window.click(1, 2);
+			return { text, app: window.app, apps: await desktop.apps.list({ runningOnly: true }) };
+		`);
+		expect(payloadOf(result)).toMatchObject({
+			capabilities: { agentDesktopGeneration: reply.capabilities.agentDesktopGeneration },
+			returnValue: {
+				text: "isolated",
+				app: "test.editor",
+				apps: [expect.objectContaining({ id: "test.editor", running: true, pid: 456 })],
+			},
+		});
+		expect(errorOf(await run("await hostWindow.click(1, 2)")).message).toContain("different desktop");
+		expect(errorOf(await startRun(transport, "await isolatedWindow.click(1, 2)")).message).toContain(
+			"different desktop",
+		);
+		expect(isolated.clickCount).toBe(1);
+		expect(host.clickCount).toBe(0);
+		expect(hostRead).not.toHaveBeenCalled();
+		expect(hostWrite).not.toHaveBeenCalled();
 	});
 });
 
