@@ -70,6 +70,7 @@ function makeHarness(
 
 	const ctx = {
 		session: main.session,
+		shell: { host: undefined },
 		get viewSession() {
 			return controller.target ?? main.session;
 		},
