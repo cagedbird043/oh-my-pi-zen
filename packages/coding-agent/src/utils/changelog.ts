@@ -84,7 +84,7 @@ const CHANGELOG_CATEGORY_ORDER = [
 	"Security",
 ] as const;
 
-function emptyStartupSelection(persistCurrentVersion: boolean): StartupChangelogSelection {
+export function emptyStartupSelection(persistCurrentVersion: boolean): StartupChangelogSelection {
 	return {
 		markdown: undefined,
 		persistCurrentVersion,
@@ -200,7 +200,7 @@ export async function parseChangelog(changelogPath: string | undefined): Promise
 	return parseChangelogContent(content);
 }
 
-function parseChangelogContent(content: string): ChangelogEntry[] {
+export function parseChangelogContent(content: string): ChangelogEntry[] {
 	const lines = content.split("\n");
 	const entries: ChangelogEntry[] = [];
 
