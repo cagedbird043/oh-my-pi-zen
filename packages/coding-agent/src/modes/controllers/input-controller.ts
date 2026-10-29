@@ -2367,7 +2367,7 @@ export class InputController {
 		}
 	}
 
-	/** Submit editor text to the focused subagent `id` (chat and continue shortcuts only). */
+	/** Submit chat, continue shortcuts, or viewer-scoped commands to the focused agent. */
 	async #submitToAgent(
 		id: string,
 		text: string,
