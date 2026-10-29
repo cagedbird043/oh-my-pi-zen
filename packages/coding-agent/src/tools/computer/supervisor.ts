@@ -1,23 +1,34 @@
+import { execFile, execFileSync } from "node:child_process";
+import { promisify } from "node:util";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { postmortem, untilAborted } from "@oh-my-pi/pi-utils";
-import type { DesktopCapabilities } from "@oh-my-pi/pi-natives";
 import { closeDesktopEventTaps, desktopEscapeStops, forgetDesktopEscapeStops } from "@oh-my-pi/pi-natives/desktop";
+import { postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
+import { listenWorkerErrors } from "../../subprocess/worker-client";
 import {
 	type ApprovalContextSource,
 	type ApprovalPolicy,
 	resolveApproval,
 	resolveApprovalFromContext,
 } from "../approval";
-import { listenWorkerErrors } from "../../subprocess/worker-client";
 import type { ToolSession } from "../index";
 import { ToolAbortError, ToolError, toWorkerErrorPayload } from "../tool-errors";
 import {
+	agentDesktopProcess,
+	killAgentDesktopResources,
+	removeAgentDesktopRuntime,
+	stopAgentDesktopResources,
+	type AgentDesktopResources,
+	type AgentDesktopState,
+} from "./agent-desktop";
+import { noteAgentDesktopClosedForOwner } from "./owner-state";
+import {
 	COMPUTER_WORKER_ARG,
 	type ComputerConsent,
+	type ComputerCapabilities as DesktopCapabilities,
 	type ComputerEscapeScope,
 	type ComputerRunResult,
 	type ComputerSessionSnapshot,
@@ -38,6 +49,7 @@ const SMOKE_TIMEOUT_MS = 5_000;
 // A capabilities request only ensures the native session and reads a getter, but
 // the first ensure may load the desktop addon, so it shares the start budget.
 const CAPABILITIES_TIMEOUT_MS = 10_000;
+const AGENT_DESKTOP_TIMEOUT_MS = 20_000;
 const RESTART_MESSAGE = "computer worker restarted; captures and ax refs were reset";
 
 const confirmationTitles: Record<ComputerConsent, string> = {
@@ -78,6 +90,8 @@ export interface ComputerController {
 	/** The user's message acknowledges every Escape stop so far, lifting the refusal they set. */
 	resumeAfterEscape?(): void;
 	capabilities(snapshot: ComputerSessionSnapshot, signal?: AbortSignal): Promise<DesktopCapabilities | undefined>;
+	agentDesktop?(command: "start" | "stop" | "toggle", expectedGeneration?: string): Promise<AgentDesktopState>;
+	readonly agentDesktopState?: AgentDesktopState;
 	/**
 	 * Ends the desktop session the model sees (`computer.close()`): its handles, frames, refs and control go, the
 	 * user's Escape stops stay, and the next call opens a new session.
@@ -221,6 +235,13 @@ export class ComputerSupervisor implements ComputerController {
 	#closed = false;
 	#unsubscribeMessage?: () => void;
 	#unsubscribeError?: () => void;
+	#desktopState: AgentDesktopState = "stopped";
+	#desktopResources: AgentDesktopResources = { processes: [] };
+	#desktopPending = new Map<
+		string,
+		{ promise: Promise<AgentDesktopState>; resolve(value: AgentDesktopState): void; reject(error: unknown): void }
+	>();
+	#removeDesktopExitHook?: () => void;
 
 	constructor(
 		session: ToolSession,
@@ -236,6 +257,28 @@ export class ComputerSupervisor implements ComputerController {
 		this.#timeouts = timeouts;
 		this.#callSessionTool = callSessionTool;
 		this.#escapeStops = escapeStops;
+	}
+
+	get agentDesktopState(): AgentDesktopState {
+		return this.#desktopState;
+	}
+
+	async agentDesktop(command: "start" | "stop" | "toggle", expectedGeneration?: string): Promise<AgentDesktopState> {
+		if (this.#closed) throw new ToolError("Computer session is closed");
+		if (command === "stop" && !this.#worker) return "stopped";
+		await this.#start();
+		const id = `computer-desk-${++this.#nextId}`;
+		const pending = Promise.withResolvers<AgentDesktopState>();
+		this.#desktopPending.set(id, pending);
+		try {
+			this.#safeSend({ type: "agent-desktop", id, command, expectedGeneration });
+			return await withTimeout(pending.promise, AGENT_DESKTOP_TIMEOUT_MS, "Timed out controlling agent desktop");
+		} catch (error) {
+			await this.#terminate(error);
+			throw error;
+		} finally {
+			this.#desktopPending.delete(id);
+		}
 	}
 
 	/** Whether the user pressed Escape since their latest message; read live, so a stop no run reported still counts. */
@@ -270,11 +313,12 @@ export class ComputerSupervisor implements ComputerController {
 		else signal?.addEventListener("abort", abort, { once: true });
 		try {
 			this.#safeSend({ type: "capabilities", id, session: snapshot, escape: this.#escapeScope() });
-			const capabilities = await withTimeout(
-				promise,
-				CAPABILITIES_TIMEOUT_MS,
-				"Timed out fetching computer capabilities",
-			);
+			// A generationless isolated snapshot can also have to start the compositor.
+			const timeoutMs =
+				snapshot.agentDesktop && snapshot.agentDesktopGeneration === undefined
+					? AGENT_DESKTOP_TIMEOUT_MS
+					: CAPABILITIES_TIMEOUT_MS;
+			const capabilities = await withTimeout(promise, timeoutMs, "Timed out fetching computer capabilities");
 			// The worker checks for the user's Escape only during runs, so a stop while this was in flight is read here.
 			if (this.#escapeStopped()) throw new ToolError(ESCAPE_REFUSED_MESSAGE);
 			return capabilities;
@@ -412,6 +456,53 @@ export class ComputerSupervisor implements ComputerController {
 				this.#pendingCapabilities.delete(message.id);
 				if (message.ok) pending.resolve(message.capabilities);
 				else pending.reject(errorFromPayload(message.error));
+				return;
+			}
+			case "agent-desktop-resources": {
+				this.#desktopResources = message.resources;
+				this.#removeDesktopExitHook ??= postmortem.register(
+					`agent-desktop-${this.#escapeKey}`,
+					() => {
+						const watchdog = this.#desktopResources.watchdog;
+						if (watchdog && agentDesktopProcess(watchdog.pid)?.startTime === watchdog.startTime) {
+							try {
+								process.kill(watchdog.pid, "SIGTERM");
+							} catch (error) {
+								if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+							}
+							return;
+						}
+						killAgentDesktopResources(this.#desktopResources, "SIGKILL");
+						const { scriptName } = this.#desktopResources;
+						if (scriptName) {
+							try {
+								execFileSync(
+									"qdbus6",
+									["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", scriptName],
+									{ timeout: 1000, stdio: "ignore" },
+								);
+							} catch {
+								/* Host may already be shutting down. */
+							}
+						}
+						removeAgentDesktopRuntime(this.#desktopResources);
+					},
+					{ exitOnly: true },
+				);
+				return;
+			}
+			case "agent-desktop-state":
+				if (message.closedByUser && message.state === "stopped") {
+					noteAgentDesktopClosedForOwner(this.#session.getEvalKernelOwnerId?.());
+				}
+				this.#desktopState = message.state;
+				return;
+			case "agent-desktop": {
+				const pending = this.#desktopPending.get(message.id);
+				if (message.ok) {
+					this.#desktopState = message.state;
+					pending?.resolve(message.state);
+				} else pending?.reject(errorFromPayload(message.error));
 				return;
 			}
 			case "control-request": {
@@ -577,6 +668,8 @@ export class ComputerSupervisor implements ComputerController {
 	}
 
 	async #terminate(reason: unknown): Promise<void> {
+		for (const pending of this.#desktopPending.values()) pending.reject(reason);
+		this.#desktopPending.clear();
 		const worker = this.#worker;
 		this.#worker = undefined;
 		this.#startPromise = undefined;
@@ -597,6 +690,18 @@ export class ComputerSupervisor implements ComputerController {
 		for (const resolve of this.#revocations.values()) resolve();
 		this.#revocations.clear();
 		await worker?.terminate().catch(() => undefined);
+		const resources = this.#desktopResources;
+		this.#desktopResources = { processes: [] };
+		this.#desktopState = "stopped";
+		await stopAgentDesktopResources(resources);
+		if (!resources.watchdog && resources.scriptName)
+			await promisify(execFile)(
+				"qdbus6",
+				["org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting.unloadScript", resources.scriptName],
+				{ timeout: 1000 },
+			).catch(() => {});
+		this.#removeDesktopExitHook?.();
+		this.#removeDesktopExitHook = undefined;
 	}
 
 	async reset(): Promise<void> {

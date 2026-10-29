@@ -578,15 +578,16 @@ mod tests {
 	#[test]
 	fn clipped_window_must_fit_a_single_display() {
 		let window = DesktopWindow {
-			id:      "12".into(),
-			app:     "a".into(),
-			title:   String::new(),
-			pid:     Some(7),
-			x:       -130,
-			y:       -10,
-			width:   150,
-			height:  100,
-			focused: true,
+			minimized: None,
+			id:        "12".into(),
+			app:       "a".into(),
+			title:     String::new(),
+			pid:       Some(7),
+			x:         -130,
+			y:         -10,
+			width:     150,
+			height:    100,
+			focused:   true,
 		};
 		let display = DesktopDisplay {
 			id:           "2".into(),
