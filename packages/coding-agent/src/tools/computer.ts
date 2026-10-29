@@ -8,10 +8,10 @@ import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { callSessionTool } from "../eval/js/tool-bridge";
 import type { EvalPreludeContext, HostEvalPreludeDefinition } from "../eval/preludes";
 import computerUsePrompt from "../prompts/system/computer-use.md" with { type: "text" };
-import { enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
 import { assertActEnabled, describeActDecision, describeExpectVerdict, isActEnabled } from "./act/decide";
 import { actInWindow, type ComputerCaller, expectInWindow, type WindowActOptions } from "./computer/act";
 import { type ComputerCallStep, isReadOnlyComputerCall, renderComputerCall } from "./computer/call";
+import { computerTurnInFlight, registerComputerController } from "./computer/owner-state";
 import {
 	type ComputerScreenshot,
 	type ComputerSessionSnapshot,
@@ -21,11 +21,9 @@ import {
 	secureInputNotice,
 } from "./computer/protocol";
 import { type ComputerController, ComputerSupervisor } from "./computer/supervisor";
-import { computerTurnInFlight, registerComputerController } from "./computer/owner-state";
 import type { ToolSession } from "./index";
 import { renderFunctionRun, renderStatusCallChain } from "./run-code";
-import { ToolError, throwIfAborted } from "./tool-errors";
-import { clampTimeout } from "./tool-timeouts";
+import { enforceInlineByteCap, saveOutputArtifact } from "./streaming-output";
 import {
 	cfgComputerTakeover,
 	cfgComputerDisplay,
@@ -34,6 +32,8 @@ import {
 	cfgComputerMaxWidth,
 	cfgToolsMaxTimeout,
 } from "./settings";
+import { ToolError, throwIfAborted } from "./tool-errors";
+import { clampTimeout } from "./tool-timeouts";
 
 // Image transports that cannot preserve native screenshot detail resize frames
 // without returning transformed dimensions. Keep their native coordinate frames
@@ -54,7 +54,12 @@ function usesCoordinateSafeImageSizing(model: Model | undefined): boolean {
 	);
 }
 
-interface ComputerRunParams {
+interface ComputerTarget {
+	agentDesktop?: boolean;
+	agentDesktopGeneration?: string;
+}
+
+interface ComputerRunParams extends ComputerTarget {
 	action: "run";
 	code?: string;
 	fn?: string;
@@ -63,13 +68,13 @@ interface ComputerRunParams {
 	timeout?: number;
 }
 
-interface ComputerCallParams {
+interface ComputerCallParams extends ComputerTarget {
 	action: "call";
 	chain: ComputerCallStep[];
 	timeout?: number;
 }
 
-interface ComputerActParams {
+interface ComputerActParams extends ComputerTarget {
 	action: "act";
 	window: string | number;
 	intent: string;
@@ -80,7 +85,7 @@ interface ComputerActParams {
 	timeout?: number;
 }
 
-interface ComputerExpectParams {
+interface ComputerExpectParams extends ComputerTarget {
 	action: "expect";
 	window: string | number;
 	condition: string;
@@ -93,9 +98,12 @@ type ComputerParams =
 	| ComputerCallParams
 	| ComputerActParams
 	| ComputerExpectParams
-	| { action: "capabilities" }
-	| { action: "close" };
+	| (ComputerTarget & { action: "capabilities" })
+	| (ComputerTarget & { action: "close" })
+	| { action: "agent-desktop" };
 type ComputerParamsSchema = Type<ComputerParams>;
+
+const computerTargetSchema = { "agentDesktop?": "boolean", "agentDesktopGeneration?": "string" } as const;
 
 const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
 	type({
@@ -109,6 +117,7 @@ const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
 			"true = desktop inspection only: screenshots and ax reads allowed, desktop input/mutation blocked",
 		),
 		"timeout?": type("number").describe("run budget in seconds"),
+		...computerTargetSchema,
 		"+": "reject",
 	})
 		.or({
@@ -117,6 +126,7 @@ const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
 				.array()
 				.describe("desktop helper invocation with at most one window/element handle hop"),
 			"timeout?": type("number").describe("run budget in seconds"),
+			...computerTargetSchema,
 			"+": "reject",
 		})
 		.or({
@@ -128,6 +138,7 @@ const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
 			"threshold?": type("0 < number <= 1").describe("confidence needed"),
 			"dry_run?": type("boolean").describe("pick without acting"),
 			"timeout?": type("number").describe("budget in seconds"),
+			...computerTargetSchema,
 			"+": "reject",
 		})
 		.or({
@@ -136,10 +147,12 @@ const getComputerParamsSchema: () => ComputerParamsSchema = once(() =>
 			condition: type("string > 0").describe("what the window should show, in words"),
 			"threshold?": type("0 < number <= 1").describe("probability needed"),
 			"timeout?": type("number").describe("budget in seconds"),
+			...computerTargetSchema,
 			"+": "reject",
 		})
-		.or({ action: "'capabilities'", "+": "reject" })
-		.or({ action: "'close'", "+": "reject" }),
+		.or({ action: "'capabilities'", ...computerTargetSchema, "+": "reject" })
+		.or({ action: "'close'", ...computerTargetSchema, "+": "reject" })
+		.or({ action: "'agent-desktop'", "+": "reject" }),
 );
 
 interface ComputerPreludeDetails extends Partial<
@@ -255,6 +268,7 @@ function describeComputerCall(parameters: unknown): string | undefined {
 			return `desktop.window(${JSON.stringify(parsed.window)}).expect(${JSON.stringify(parsed.condition)})`;
 		case "capabilities":
 		case "close":
+		case "agent-desktop":
 			return parsed.action;
 	}
 }
@@ -268,6 +282,16 @@ async function invokeComputer(
 	throwIfAborted(context.signal);
 
 	switch (params.action) {
+		case "agent-desktop": {
+			if (!controller.agentDesktop) throw new ToolError("Agent desktop is unavailable");
+			const capabilities = await controller.capabilities(
+				buildComputerSnapshot(session, true, { agentDesktop: true }),
+				context.signal,
+			);
+			throwIfAborted(context.signal);
+			if (!capabilities?.agentDesktopGeneration) throw new ToolError("Agent desktop did not publish its generation");
+			return { content: [], details: { generation: capabilities.agentDesktopGeneration } };
+		}
 		case "run":
 		case "call":
 			return await runComputer(session, controller, params, context);
@@ -277,7 +301,7 @@ async function invokeComputer(
 			if (params.type !== undefined) options.type = params.type;
 			if (params.setValue !== undefined) options.setValue = params.setValue;
 			if (params.threshold !== undefined) options.threshold = params.threshold;
-			const call = computerCaller(session, controller, params.timeout, context);
+			const call = computerCaller(session, controller, params, context);
 			const decision = await actInWindow(session, call, params.window, params.intent, options, context.signal);
 			return {
 				content: [{ type: "text", text: describeActDecision(params.intent, decision) }],
@@ -286,7 +310,7 @@ async function invokeComputer(
 		}
 		case "expect": {
 			assertActEnabled(session, "win.expect");
-			const call = computerCaller(session, controller, params.timeout, context);
+			const call = computerCaller(session, controller, params, context);
 			const verdict = await expectInWindow(
 				session,
 				call,
@@ -301,7 +325,10 @@ async function invokeComputer(
 			};
 		}
 		case "capabilities": {
-			const capabilities = await controller.capabilities(buildComputerSnapshot(session, true), context.signal);
+			const capabilities = await controller.capabilities(
+				buildComputerSnapshot(session, true, params),
+				context.signal,
+			);
 			throwIfAborted(context.signal);
 			return {
 				content: [
@@ -314,6 +341,11 @@ async function invokeComputer(
 			};
 		}
 		case "close":
+			if (params.agentDesktop) {
+				await controller.agentDesktop?.("stop", params.agentDesktopGeneration);
+				throwIfAborted(context.signal);
+				return { content: [] };
+			}
 			await controller.reset();
 			throwIfAborted(context.signal);
 			return { content: [{ type: "text", text: "Closed computer session" }] };
@@ -328,15 +360,15 @@ async function invokeComputer(
 function computerCaller(
 	session: ToolSession,
 	controller: ComputerController,
-	timeout: number | undefined,
+	params: ComputerActParams | ComputerExpectParams,
 	context: EvalPreludeContext,
 ): ComputerCaller {
-	const budgetMs = clampTimeout("computer", timeout, cfgToolsMaxTimeout.get(session.settings)) * 1000;
+	const budgetMs = clampTimeout("computer", params.timeout, cfgToolsMaxTimeout.get(session.settings)) * 1000;
 	const deadline = Date.now() + budgetMs;
 	return async chain => {
 		const remaining = deadline - Date.now();
 		if (remaining <= 0) throw new ToolError(`Computer act helper timed out after ${budgetMs}ms`);
-		const snapshot = buildComputerSnapshot(session, isReadOnlyComputerCall(chain));
+		const snapshot = buildComputerSnapshot(session, isReadOnlyComputerCall(chain), params);
 		const run = await controller.run(renderComputerCall(chain), remaining, snapshot, context.signal, context.context);
 		throwIfAborted(context.signal);
 		if (run.error) throw new ToolError(`${run.error.name}: ${run.error.message}`);
@@ -355,7 +387,11 @@ function resolveComputerRunCode(params: ComputerRunParams | ComputerCallParams):
 }
 
 /** Freezes the current session settings into the snapshot every worker command carries. */
-function buildComputerSnapshot(session: ToolSession, readOnly: boolean): ComputerSessionSnapshot {
+function buildComputerSnapshot(
+	session: ToolSession,
+	readOnly: boolean,
+	target: ComputerTarget,
+): ComputerSessionSnapshot {
 	const coordinateSafe = usesCoordinateSafeImageSizing(session.getActiveModel?.());
 	const cap = (configured: number, safe: number) => (coordinateSafe ? Math.min(configured, safe) : configured);
 	return {
@@ -368,6 +404,8 @@ function buildComputerSnapshot(session: ToolSession, readOnly: boolean): Compute
 		readOnly,
 		takeover: cfgComputerTakeover.get(session.settings),
 		displayTurn: computerTurnInFlight(session.getEvalKernelOwnerId?.() ?? undefined),
+		agentDesktop: target.agentDesktop,
+		agentDesktopGeneration: target.agentDesktopGeneration,
 	};
 }
 
@@ -382,7 +420,7 @@ async function runComputer(
 	// Direct inspection calls run read-only so the desktop guard backs the read approval tier.
 	const readOnly = params.action === "call" ? isReadOnlyComputerCall(params.chain) : (params.read_only ?? false);
 	const timeoutSeconds = clampTimeout("computer", params.timeout, cfgToolsMaxTimeout.get(session.settings));
-	const snapshot = buildComputerSnapshot(session, readOnly);
+	const snapshot = buildComputerSnapshot(session, readOnly, params);
 	const run = await controller.run(code, timeoutSeconds * 1000, snapshot, signal, context.context);
 	throwIfAborted(signal);
 
