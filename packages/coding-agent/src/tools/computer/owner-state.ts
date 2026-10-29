@@ -1,8 +1,42 @@
+import { ToolError } from "../tool-errors";
+import type { AgentDesktopState } from "./agent-desktop";
 import type { ComputerController } from "./supervisor";
 
 const ownedSupervisors = new Map<string, Set<ComputerController>>();
 /** Per owner with agent turns: the turn in flight, or between turns the one that ended last, counted from 1. */
 const ownerTurns = new Map<string, { turn: number; inFlight: boolean }>();
+const desktopClosedNotices = new Set<string>();
+
+export function agentDesktopStateForOwner(ownerId: string): AgentDesktopState {
+	for (const controller of ownedSupervisors.get(ownerId) ?? []) {
+		const state = controller.agentDesktopState;
+		if (state && state !== "stopped") return state;
+	}
+	return "stopped";
+}
+
+export async function controlAgentDesktopForOwner(
+	ownerId: string,
+	command: "start" | "stop" | "toggle",
+): Promise<AgentDesktopState> {
+	for (const controller of ownedSupervisors.get(ownerId) ?? []) {
+		if (!controller.agentDesktop) continue;
+		const wasRunning = controller.agentDesktopState !== "stopped";
+		const state = await controller.agentDesktop(command);
+		if (command === "stop" && wasRunning) noteAgentDesktopClosedForOwner(ownerId);
+		return state;
+	}
+	throw new ToolError("Enable the computer prelude with /computer on before using /desk");
+}
+
+export function noteAgentDesktopClosedForOwner(ownerId: string | null | undefined): void {
+	if (ownerId) desktopClosedNotices.add(ownerId);
+}
+
+/** Consume once, at the next user-message dispatch, without changing the system/cache prefix. */
+export function takeAgentDesktopClosedNotice(ownerId: string): boolean {
+	return desktopClosedNotices.delete(ownerId);
+}
 
 /** Registers a controller for owner-scoped session cleanup. */
 export function registerComputerController(ownerId: string | undefined, controller: ComputerController): () => void {
@@ -78,6 +112,7 @@ export function resumeComputerUseForOwner(ownerId: string | undefined): void {
 export async function releaseComputerSessionsForOwner(ownerId: string | undefined): Promise<void> {
 	if (!ownerId) return;
 	ownerTurns.delete(ownerId);
+	desktopClosedNotices.delete(ownerId);
 	const controllers = ownedSupervisors.get(ownerId);
 	if (!controllers) return;
 	ownedSupervisors.delete(ownerId);
