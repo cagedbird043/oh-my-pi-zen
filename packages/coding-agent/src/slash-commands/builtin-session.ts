@@ -693,6 +693,15 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: thenClear(ctx => ctx.handleHotkeysCommand()),
 	},
 	{
+		name: "redraw",
+		icon: "redo",
+		description: "Rebuild terminal scrollback from the transcript (restores missing rows)",
+		handleTui: (_command, runtime) => {
+			runtime.ctx.shell.host?.replayHistory();
+			clearSubmittedText(runtime);
+		},
+	},
+	{
 		name: "tools",
 		inline: true,
 		icon: "tools",
