@@ -2,6 +2,13 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 
 <instruction>
 - Direct helpers each run one approved call in the persistent desktop session and return real structured values; screenshots auto-display as Eval images.
+- KDE Plasma Wayland: `const desk = await computer.agentDesktop()` (Python: `desk = await computer.agentDesktop()`) starts a hidden, isolated 1600×1000 desktop and returns the same helper surface (`windows`, `window`, screenshots/input/AX, `apps`, `clipboard`, `run`, `capabilities`, `close`). Repeated calls return the same facade; after closure they start a new empty session. `desk.run` binds its `desktop` to that isolated session; handles and clipboard never cross desktops. `computer.capabilities().agentDesktop` reports availability.
+- Closing/restarting the agent desktop invalidates its old handles (`已失效`), even if AX ref names repeat. You MUST resolve new window/element handles after reopening.
+- You SHOULD use the agent desktop when the user must not be disturbed or you need fresh application windows. You MAY start it yourself; the user can inspect/hide it with `/desk`, prestart it hidden with `/desk start`, or destroy it with `/desk stop`. `desk.close()` destroys only that desktop. Isolation does not authorize external side effects.
+- Agent desktops MUST NOT open browsers; use the browser tool for web tasks.
+- Host-focus restrictions and human confirmation for `control.acquire` apply to the host desktop. On the isolated agent desktop, raises, takeover input and control grants affect only its own focus/pointer; they do not require host-control approval.
+- KDE Plasma Wayland uses backend `"kwin"`: window listings include minimized windows (`minimized?: boolean`); per-window screenshots include decorations but omit shadows. Minimized-window capture fails: raise that window before capturing, only on the isolated desktop unless the user authorized host activation. KWin's compositor input needs no portal authorization dialog. Takeover can temporarily move focus; AX avoids that. Root input on the agent desktop controls only its own pointer and focus.
+- Agent-desktop `apps.list()` scopes `running`/`pid` to its own windows; host apps and windowless background services are not counted as running.
 - Desktop root: `displays`, `windows({app?, title?})`, `screenshot`, `zoom({x, y, width, height}, {silent?})`,
   `click`, `doubleClick`, `move`, `drag`, `scroll`, `type`, `press`, `elementAt(x, y)`, `focusedElement`,
   `clipboard.read`/`clipboard.write`, `capabilities`, `close`.
@@ -36,7 +43,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   The `title` filter accepts a case-insensitive substring or a JavaScript `RegExp`.
 - `windows()` returns plain records `{id, app, title, pid?, x, y, width, height, focused}`, not handles: no `bounds`, no handle methods. `id` is a string (`"39452"`, not `39452`).
   Python: dicts (`w["x"]`, `w.get("pid")`). Handle: `await computer.window(w["id"])`.
-- `windows()` lists at most 48 matches. On macOS `window(id | {app})` searches every window; on Linux and Windows it searches the first 48.
+- `windows()` lists at most 48 matches. On macOS and KWin, `window(id | {app})` searches every window; other Linux and Windows backends search the first 48.
   - On macOS without Screen Recording, other apps' window titles are empty: resolve by `app` or id and read `ax()`.
   - A failed `title` filter does not prove the window is absent.
 - `await win.observe({silent?, all?, maxDepth?})` returns/emits the full screenshot and AX tree together
@@ -72,7 +79,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - `computer.apps.list({query?, runningOnly?})` discovers native application IDs, paths and running PIDs.
 - `computer.apps.open(idOrNameOrNativeAppPath, {activate?})` launches an exact ID/path or unique exact name.
   - On macOS it launches or reopens only when needed, behind the user's app,
-    and returns the app with `window`, its frontmost `ComputerWindow` (null if none appeared within 3 s); other platforms return `window: null`.
+    and returns the app with `window`, its frontmost `ComputerWindow` (null if none appeared within 3 s); KDE Plasma host and agent desktops also return a matching `window` within 3 s; other platforms return `window: null`.
   - It requires exec approval and cannot run with `read_only: true`.
   - Deliberate activation defaults off.
   - On macOS `computer.apps.open(fileFolderOrUrl, {app?, reveal?})` opens a document, folder or URL
@@ -105,7 +112,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - `win.paste(id,{purpose,reference,format,content})` needs the exact AX field and complete payload; `format` is `text`, rendered `markdown`, or `html`, subject to `pasteFormats` and target support. Paste and gesture each require control and separate local confirmation.
   - `win.viewerScreenshot(id,{purpose})` is a separately approved read of an already-connected viewer; never use it to authorize remote input.
   - `computer.systemAudio.record({purpose,durationMs,maxBytes,saveTo?})` captures all machine output, not a single app or microphone. It always needs exec and a new local confirmation. No WAV is saved without an approved destination. Never pass approval as an argument.
-- `computer.control.acquire({reason})` requires live human confirmation for task-scoped control;
+- On the host desktop, `computer.control.acquire({reason})` requires live human confirmation for task-scoped control;
   window input needs no grant (it runs in the background with or without acquired control).
   - It returns `{active: true}` or `{active: false, reason}`:
     - `"denied"`: the user declined or the confirmation was cancelled.
@@ -144,7 +151,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - JavaScript `await computer.run(fnOrCode, { args?, read_only?, timeout? })` runs a multi-step function or code string.
   - Functions receive `{ desktop, wait, assert }`, then each `args` item as a further argument:
     `computer.run(async ({ desktop }, path) => …, { args: [path] })`.
-  - `desktop` has the same helpers as `computer`, and `computer` inside a run names that same `desktop` (without `run`); cell variables are not captured.
+  - `desktop` has the same helpers as `computer`, and `computer` inside a run names that same `desktop` (without `run`); cell variables are not captured.{% if act %} Call `win.act` and `win.expect` directly from Eval, not inside `computer.run`.{% endif %}
   - Plain data, functions, and `RegExp` values are supported in `args`.
   - Group predictable actions and their verification in one run; stop and inspect when the outcome is uncertain.
 - Python helpers use the same names with keyword arguments becoming the trailing options object (`await win.click(10, 20, button="right")`);
@@ -220,7 +227,7 @@ await win.click(120, 48, button="right")
     even if the read was cut short by `maxDepth` or a node limit; unseen matches may exist.
   - Equal fields do not prove `eM` is the same control: check it before acting on it.
 {% if ompTakeover %}
-- omp, never you, decides whether an input call takes over (real pointer and keyboard input, which the user's Escape stops), from the user's setting;
+- On the host desktop, omp, never you, decides whether an input call takes over (real pointer and keyboard input, which the user's Escape stops), from the user's setting;
   input helpers take no `takeover` option, and passing one throws with nothing sent. Never ask the user whether to take over.
   - The user's setting takes over input to a window in front of them, or every window and element input call;
     other input runs in the background without moving the user's pointer or activating the target.
@@ -229,7 +236,7 @@ await win.click(120, 48, button="right")
   - When a screenshot proves background input to a window did nothing and AX cannot do it, tell the user the step needs that window in front of them.
   - OS acceptance alone does not prove the application acted.
 {% else %}
-- Window input runs in the background without moving the user's pointer or activating the target, with or without acquired control.
+- Host window input runs in the background without moving the user's pointer or activating the target, with or without acquired control.
   Pass `takeover` only in the one case below.
   - When a background route is unavailable, the tool decides:
     - it reruns that call in takeover, hands the keyboard back to the user's window and says what it did in the output
@@ -238,7 +245,7 @@ await win.click(120, 48, button="right")
   - Only when a screenshot proves a background call did nothing and AX cannot do it, repeat that call with `{ takeover: true }`.
   - OS acceptance alone does not prove the application acted.
 {% endif %}
-- When the user's setting refuses takeover, it also refuses the calls below before anything is sent.
+- When the user's setting refuses host takeover, it also refuses the host calls below before anything is sent.
   Stay in the background: use AX, `win.menu` or another window route, or tell the user the step needs their screen.
   - {% if not ompTakeover %}`takeover: true`, {% endif %}`raise()`, `apps.open(…, { activate: true })`, `apps.open(…, { reveal: true })`, `control.acquire`, desktop-root input
   - off macOS `el.focus()`
@@ -246,7 +253,7 @@ await win.click(120, 48, button="right")
   - on macOS every call that opens a menu or names a `menu` item (right-click, Control-click, `perform("AXShowMenu")`, `menu:`,
     `press()` or a click, hold or drag on a popup button or menu button, `setValue` on a popup button), since an open menu takes the user's keyboard
     Space/Up/Down keys on those controls are still sent; a menu they open is closed before the call returns.
-- `raise()` and `apps.open(…, { activate: true })` bring the app forward and take the user's keyboard.
+- On the host desktop, `raise()` and `apps.open(…, { activate: true })` bring the app forward and take the user's keyboard.
   NEVER call them to make input work; launching, reopening and window input work in the background.
 - macOS background routes cover left-button drags and `holdMouse` that start on a slider, scroll bar, splitter or stepper,
   middle-button drags, modified clicks, right-clicks and scrolls.
@@ -293,8 +300,8 @@ await win.click(120, 48, button="right")
   In a run, use `wait(predicate, {timeout, interval, label})` for a specific state rather than assuming a fixed sleep means success.
   - Its timeout names `label` and says the condition stayed false: not that the input failed. Read the current state once before acting again.
   - For a window an action opens, prefer `computer.window({app, title, wait: ms})`.
-- Desktop-root pointer helpers (`computer.click`, `computer.move`, …) drive the user's real pointer; act through window handles.
-- Wayland: per-window native input and `.raise()` are unavailable; use AX, or desktop input after focusing the target yourself.
+- Host-desktop root pointer helpers (`computer.click`, `computer.move`, …) drive the user's real pointer; act through window handles or use the isolated agent desktop.
+- Other Wayland backends: per-window native input and `.raise()` are unavailable; use AX, or desktop input after focusing the target yourself.
 - macOS `screenLocked` (in `capabilities()`, a screenshot result, or a run's leading `Note:`):
   - A display capture shows the lock screen and a window capture that window's last frame.
   - Keystrokes, takeover and AX fail until someone unlocks, while background clicks still reach the app.

@@ -56,9 +56,11 @@ import {
 	waitForRun,
 } from "../run-scope";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tool-errors";
+import { AgentDesktop, type AgentDesktopFactory, supportsAgentDesktop } from "./agent-desktop";
 import { unknownOptionsMessage } from "./option-errors";
 import {
 	type ComputerConsent,
+	type ComputerCapabilities,
 	type ComputerEscapeScope,
 	type ComputerRunOk,
 	type ComputerScreenshot,
@@ -77,6 +79,9 @@ import {
 	type ToolReply,
 } from "./protocol";
 import { describeWindowMiss, matchesRunningApp, matchesWindowApp } from "./window-miss";
+
+const STALE_AGENT_DESKTOP =
+	"Agent desktop handle 已失效 (stale desktop generation); call computer.agentDesktop() and resolve new handles";
 
 /** A native input call; resolves to its takeover focus report when it took over. */
 type InputCall = Promise<DesktopFocusReturn | null | void>;
@@ -147,7 +152,7 @@ export interface NativeDesktopSession
 	scroll(target: string, x: number, y: number, dx: number, dy: number, opts?: PointerOptions | null): InputCall;
 	typeText(target: string, text: string, opts?: PointerOptions | null): TypeCall;
 	keyChord(target: string, keys: string[], opts?: PointerOptions | null): InputCall;
-	raiseWindow(windowId: string): Promise<void>;
+	raiseWindow(windowId: string, expectedActive?: string): Promise<void>;
 	axSnapshot(target: string, opts?: AxSnapshotOptions | null): Promise<{ text: string; covered?: boolean }>;
 	axFind(target: string, query: AxQuery): Promise<AxFindResult>;
 	axElementAt(target: string, x: number, y: number): Promise<AxNode | null | undefined>;
@@ -314,6 +319,23 @@ interface ScopedResources {
 	gesture?: GesturePlan;
 	presentation?: symbol;
 }
+
+/** Observation ids, canvases and input grants belong to exactly one native desktop session. */
+class DesktopBindings {
+	readonly observations = new Map<string, DeliveredFrame>();
+	readonly canvasBases = new Map<string, CanvasBinding>();
+	readonly resources: ScopedResources = { authority: new AbortController() };
+
+	clear(preserveCanvas = false): void {
+		this.observations.clear();
+		this.resources.gesture = undefined;
+		if (!preserveCanvas) {
+			this.canvasBases.clear();
+			this.resources.presentation = undefined;
+		}
+	}
+}
+
 type Bounds = { x: number; y: number; width: number; height: number };
 /**
  * One window listing and what matched; `running` is set when the app filter named no window's app and the running-app
@@ -350,6 +372,7 @@ const controlAcquireKeys = ["reason"] satisfies Array<keyof ControlAcquireOption
 type PendingTool = { resolve(value: unknown): void; reject(reason?: unknown): void };
 interface ActiveRun {
 	id: string;
+	agentDesktop: boolean;
 	/** Escape stops the user acknowledged; any more stop the run. */
 	acknowledgedEscapeStops: number;
 	ac: AbortController;
@@ -2162,6 +2185,13 @@ export class ComputerWorkerCore {
 	readonly #createSession?: NativeDesktopSessionFactory;
 	readonly #unsubscribe: () => void;
 	#session?: NativeDesktopSession;
+	#agentSession?: NativeDesktopSession;
+	#guardedAgentSession?: NativeDesktopSession;
+	#agentGeneration?: string;
+	#agentSessionInit?: Promise<NativeDesktopSession>;
+	#agentSessionClosing?: Promise<void>;
+	#desktopCommandQueue: Promise<void> = Promise.resolve();
+	readonly #agentDesktop: AgentDesktop;
 	/** In-flight lazy session creation, shared so concurrent run/capabilities requests never double-create. */
 	#sessionInit?: Promise<NativeDesktopSession>;
 	#runtime?: JsRuntime;
@@ -2175,18 +2205,25 @@ export class ComputerWorkerCore {
 	 * promises) keeps that run's aborted context instead of borrowing the next run's signal and read-only policy.
 	 */
 	readonly #runContexts = new AsyncLocalStorage<ComputerRunContext>();
-	/** Only full observations delivered through this worker (never a caller-invented ID or a zoom). */
-	readonly #observations = new Map<string, DeliveredFrame>();
-	/** One native-issued, annotation-only geometry binding per exact window in this session. */
-	readonly #canvasBases = new Map<string, CanvasBinding>();
-	readonly #resources: ScopedResources = { authority: new AbortController() };
+	readonly #hostBindings = new DesktopBindings();
+	readonly #agentBindings = new DesktopBindings();
 	#closed = false;
 	/** The latest agent turn whose end was sent here; a run of that turn or earlier, arriving late, holds nothing. */
 	#releasedTurn = 0;
 
-	constructor(transport: ComputerWorkerTransport, createSession?: NativeDesktopSessionFactory) {
+	constructor(
+		transport: ComputerWorkerTransport,
+		createSession?: NativeDesktopSessionFactory,
+		createAgentDesktop: AgentDesktopFactory = (changed, closed) => new AgentDesktop(changed, closed),
+	) {
 		this.#transport = transport;
 		this.#createSession = createSession;
+		this.#agentDesktop = createAgentDesktop(
+			resources => this.#transport.send({ type: "agent-desktop-resources", resources }),
+			() => {
+				void this.#stopAgentDesktop(true);
+			},
+		);
 		this.#unsubscribe = transport.onMessage(message => this.handle(message));
 		this.#transport.send({ type: "ready" });
 	}
@@ -2203,30 +2240,36 @@ export class ComputerWorkerCore {
 			case "capabilities":
 				void this.#capabilities(message);
 				return;
+			case "agent-desktop":
+				this.#desktopCommandQueue = this.#desktopCommandQueue.then(() => this.#desktopCommand(message));
+				return;
 			case "abort":
 				if (this.#active?.id === message.id) this.#active.ac.abort(new ToolAbortError());
 				return;
 			case "revoke-control":
-				this.#observations.clear();
-				this.#resources.gesture = undefined;
 				if (message.preserveCanvas && !this.#active) {
+					this.#hostBindings.clear(true);
+					this.#agentBindings.clear(true);
 					this.#session?.releaseControl();
+					this.#agentSession?.releaseControl();
 				} else {
-					this.#canvasBases.clear();
-					this.#resources.presentation = undefined;
+					this.#hostBindings.clear();
+					this.#agentBindings.clear();
 					this.#active?.ac.abort(new ToolAbortError("Computer control revoked"));
 					this.#session?.cancel();
+					this.#agentSession?.cancel();
 				}
 				this.#transport.send({ type: "control-revoked", id: message.id });
 				return;
 			case "release-display":
 				this.#releasedTurn = Math.max(this.#releasedTurn, message.turn);
 				this.#session?.releaseDisplayAwake();
+				this.#agentSession?.releaseDisplayAwake();
 				return;
 			case "resume-display":
 				if (this.#active?.displayTurn !== message.from) return;
 				this.#active.displayTurn = message.turn;
-				this.#session?.holdDisplayUntilReleased();
+				(this.#active.agentDesktop ? this.#agentSession : this.#session)?.holdDisplayUntilReleased();
 				return;
 			case "tool-reply":
 				this.#deliverToolReply(message.id, message.reply);
@@ -2236,7 +2279,12 @@ export class ComputerWorkerCore {
 		}
 	}
 
-	#sendError(type: "result" | "capabilities", id: string, error: RunErrorPayload, output?: ComputerRunOk): void {
+	#sendError(
+		type: "result" | "capabilities" | "agent-desktop",
+		id: string,
+		error: RunErrorPayload,
+		output?: ComputerRunOk,
+	): void {
 		this.#transport.send(
 			type === "result" && output ? { type, id, ok: false, error, output } : { type, id, ok: false, error },
 		);
@@ -2275,6 +2323,96 @@ export class ComputerWorkerCore {
 		}
 	}
 
+	async #ensureAgentSession(
+		snapshot: ComputerSessionSnapshot,
+		escape: ComputerEscapeScope,
+	): Promise<NativeDesktopSession> {
+		await this.#agentSessionClosing;
+		if (this.#closed) throw new ToolError("Computer worker is closed");
+		if (
+			snapshot.agentDesktopGeneration !== undefined &&
+			(!this.#agentSession || snapshot.agentDesktopGeneration !== this.#agentGeneration)
+		)
+			throw new ToolError(STALE_AGENT_DESKTOP);
+		if (this.#agentSession) return this.#agentSession;
+		this.#agentSessionInit ??= (async () => {
+			const address = await this.#agentDesktop.start();
+			this.#transport.send({ type: "agent-desktop-state", state: this.#agentDesktop.state });
+			try {
+				// Desktop addon loading stays lazy so worker readiness works without a platform addon.
+				const create = this.#createSession ?? (await import("@oh-my-pi/pi-natives/desktop")).createDesktopSession;
+				const session = await create({
+					...address,
+					display: snapshot.display,
+					escapeStopKey: escape.key,
+					agentId: snapshot.agentId,
+					agentCursor: snapshot.agentCursor,
+				});
+				const generation = crypto.randomUUID();
+				this.#agentSession = session;
+				this.#agentGeneration = generation;
+				this.#guardedAgentSession = this.#guard(session, generation);
+				return session;
+			} catch (error) {
+				await this.#agentDesktop.stop();
+				this.#transport.send({ type: "agent-desktop-state", state: "stopped" });
+				throw nativeError(error);
+			}
+		})();
+		try {
+			return await this.#agentSessionInit;
+		} finally {
+			this.#agentSessionInit = undefined;
+		}
+	}
+
+	async #stopAgentDesktop(closedByUser = false): Promise<void> {
+		if (this.#agentSessionClosing) return this.#agentSessionClosing;
+		this.#agentSessionClosing = (async () => {
+			if (this.#active?.agentDesktop) this.#active.ac.abort(new ToolAbortError("Agent desktop closed"));
+			await this.#agentSessionInit?.catch(() => {});
+			const session = this.#agentSession;
+			this.#agentSession = undefined;
+			this.#guardedAgentSession = undefined;
+			this.#agentGeneration = undefined;
+			this.#agentBindings.clear();
+			try {
+				await session?.close();
+			} finally {
+				await this.#agentDesktop.stop();
+				this.#transport.send({ type: "agent-desktop-state", state: "stopped", closedByUser });
+			}
+		})();
+		try {
+			await this.#agentSessionClosing;
+		} finally {
+			this.#agentSessionClosing = undefined;
+		}
+	}
+
+	async #desktopCommand(message: Extract<ComputerWorkerInbound, { type: "agent-desktop" }>): Promise<void> {
+		try {
+			if (this.#closed) throw new ToolError("Computer worker is closed");
+			await this.#agentSessionClosing;
+			if (message.command === "stop") {
+				if (message.expectedGeneration === undefined || message.expectedGeneration === this.#agentGeneration)
+					await this.#stopAgentDesktop();
+			} else if (message.command === "toggle") await this.#agentDesktop.toggle();
+			else await this.#agentDesktop.start();
+			this.#transport.send({ type: "agent-desktop", id: message.id, ok: true, state: this.#agentDesktop.state });
+		} catch (error) {
+			this.#sendError("agent-desktop", message.id, errorPayload(error));
+		}
+	}
+
+	#readCapabilities(session: NativeDesktopSession, agent: boolean): ComputerCapabilities {
+		return {
+			...session.capabilities,
+			agentDesktop: supportsAgentDesktop(),
+			...(agent ? { agentDesktopGeneration: this.#agentGeneration } : {}),
+		};
+	}
+
 	async #run(message: Extract<ComputerWorkerInbound, { type: "run" }>): Promise<void> {
 		if (this.#closed || this.#active) {
 			const error = this.#closed
@@ -2292,6 +2430,7 @@ export class ComputerWorkerCore {
 		const signal = AbortSignal.any([timeoutSignal, ac.signal, runAc.signal]);
 		const active: ActiveRun = {
 			id: message.id,
+			agentDesktop: message.session.agentDesktop === true,
 			acknowledgedEscapeStops: message.escape.acknowledged,
 			ac,
 			signal,
@@ -2299,16 +2438,15 @@ export class ComputerWorkerCore {
 			displayTurn: message.session.displayTurn,
 		};
 		this.#active = active;
+		const bindings = active.agentDesktop ? this.#agentBindings : this.#hostBindings;
 		// Cancel synchronously while this run owns the native session, including
 		// fire-and-forget operations still pending when the script returns.
 		let nativeCancelled = false;
+		let ownedSession: NativeDesktopSession | undefined;
 		const onNativeCancel = (): void => {
-			if (this.#active === active && this.#session) {
-				this.#observations.clear();
-				this.#canvasBases.clear();
-				this.#resources.gesture = undefined;
-				this.#resources.presentation = undefined;
-				this.#session.cancel();
+			if (this.#active === active && ownedSession) {
+				bindings.clear();
+				ownedSession.cancel();
 				nativeCancelled = true;
 			}
 		};
@@ -2318,13 +2456,16 @@ export class ComputerWorkerCore {
 		const runContext: ComputerRunContext = {
 			signal,
 			readOnly: message.session.readOnly,
-			snapshot: message.session,
+			snapshot:
+				active.agentDesktop && message.session.takeover !== "fallback"
+					? { ...message.session, takeover: "fallback" }
+					: message.session,
 			output,
 			backgroundMoveNote: false,
 			screenshots,
-			observations: this.#observations,
-			canvasBases: this.#canvasBases,
-			resources: this.#resources,
+			observations: bindings.observations,
+			canvasBases: bindings.canvasBases,
+			resources: bindings.resources,
 			confirm: (operation, reason) =>
 				this.#confirm(
 					active,
@@ -2334,12 +2475,17 @@ export class ComputerWorkerCore {
 				),
 		};
 		let returnValue: unknown;
+		let guardedSession: NativeDesktopSession | undefined;
 		let failure: { error: unknown } | undefined;
-		let completed = false;
 		try {
 			throwIfAborted(signal);
-			await this.#ensureSession(message.session, message.escape);
-			const session = this.#guarded!;
+			if (active.agentDesktop && !message.session.agentDesktopGeneration) throw new ToolError(STALE_AGENT_DESKTOP);
+			const rawSession = active.agentDesktop
+				? await this.#ensureAgentSession(message.session, message.escape)
+				: await this.#ensureSession(message.session, message.escape);
+			ownedSession = rawSession;
+			const session = (active.agentDesktop ? this.#guardedAgentSession : this.#guarded)!;
+			guardedSession = session;
 			throwIfAborted(signal);
 			// An Escape after the host's check still ends the run before the script starts.
 			this.#checkEscape();
@@ -2348,11 +2494,11 @@ export class ComputerWorkerCore {
 			if (displayTurn !== undefined && displayTurn > this.#releasedTurn) session.holdDisplayUntilReleased();
 			// Under `refuse` no foreground control stands, including a grant the
 			// model acquired before the user chose `refuse`.
-			if (message.session.takeover === "refuse" && session.controlState().active) session.releaseControl();
+			if (runContext.snapshot.takeover === "refuse" && session.controlState().active) session.releaseControl();
 			this.#runtime ??= new JsRuntime({ initialCwd: message.session.cwd, sessionId: message.session.sessionId });
 			const runtime = this.#runtime;
 			runtime.setCwd(message.session.cwd);
-			const desktop = bindRunFacade(this.#createDesktopScope(session), signal);
+			const desktop = bindRunFacade(this.#createDesktopScope(session, active.agentDesktop), signal);
 			runtime.setRunScope({
 				desktop,
 				// Run code is often written against the eval global `computer`; inside a run that name is this
@@ -2407,7 +2553,6 @@ export class ComputerWorkerCore {
 					),
 					cancelRejection,
 				]);
-				completed = true;
 			} finally {
 				signal.removeEventListener("abort", onCancel);
 			}
@@ -2417,13 +2562,12 @@ export class ComputerWorkerCore {
 			// Successful helper completion invalidates outstanding native work but
 			// preserves an explicitly acquired task grant. Errors revoke it.
 			signal.removeEventListener("abort", onNativeCancel);
-			if (failure === undefined && !signal.aborted && !this.#resources.gesture?.busy) this.#session?.retire();
-			else if (!nativeCancelled) {
+			if (failure === undefined && !signal.aborted && !bindings.resources.gesture?.busy) ownedSession?.retire();
+			else if (!nativeCancelled && ownedSession) {
 				// A failure revokes input authority. Canvas bases and the presentation grant none and show the drawing
 				// so far, so a bad edit keeps them; an interrupt (`onNativeCancel`) closes them.
-				this.#observations.clear();
-				this.#resources.gesture = undefined;
-				this.#session?.releaseControl();
+				bindings.clear(true);
+				ownedSession.releaseControl();
 			}
 			const ended = postmortem.markExpectedCleanupError(new ToolAbortError("Computer run ended"));
 			runAc.abort(ended);
@@ -2433,18 +2577,22 @@ export class ComputerWorkerCore {
 		}
 		const partial = (): ComputerRunOk => ({ displays: output.finish(), screenshots, returnValue: undefined });
 		if (failure !== undefined) {
-			this.#sendError("result", message.id, this.#withScreenState(errorPayload(failure.error)), partial());
+			this.#sendError(
+				"result",
+				message.id,
+				this.#withScreenState(errorPayload(failure.error), ownedSession),
+				partial(),
+			);
 			return;
 		}
-		if (!completed) return;
-		let capabilities: DesktopCapabilities;
+		let capabilities: ComputerCapabilities;
 		try {
-			capabilities = (await this.#ensureSession(message.session, message.escape)).capabilities;
+			capabilities = this.#readCapabilities(ownedSession!, active.agentDesktop);
 		} catch (error) {
 			this.#sendError("result", message.id, errorPayload(nativeError(error)), partial());
 			return;
 		}
-		if (runContext.backgroundMoveNote && this.#guarded) backgroundMoveNoted.add(this.#guarded);
+		if (runContext.backgroundMoveNote && guardedSession) backgroundMoveNoted.add(guardedSession);
 		this.#transport.send({
 			type: "result",
 			id: message.id,
@@ -2459,7 +2607,12 @@ export class ComputerWorkerCore {
 	 */
 	#checkEscape(cause?: unknown, notice = ESCAPE_STOPPED_MESSAGE): void {
 		const active = this.#active;
-		if (!active || !this.#session || this.#session.escapeStops <= active.acknowledgedEscapeStops) return;
+		if (
+			!active ||
+			Math.max(this.#session?.escapeStops ?? 0, this.#agentSession?.escapeStops ?? 0) <=
+				active.acknowledgedEscapeStops
+		)
+			return;
 		if (active.escapeStop) throw active.escapeStop;
 		// What the stopped operation reported (a key left held, the user's app not handed back) stays first.
 		const stopped = new ToolError(cause === undefined ? notice : `${nativeError(cause).message}\n\n${notice}`);
@@ -2469,13 +2622,18 @@ export class ComputerWorkerCore {
 	}
 
 	/** Checks for the user's Escape before every access to the session and again when each native promise settles. */
-	#guard(session: NativeDesktopSession): NativeDesktopSession {
+	#guard(session: NativeDesktopSession, generation?: string): NativeDesktopSession {
+		const checkGeneration = (): void => {
+			if (generation !== undefined && generation !== this.#agentGeneration) throw new ToolError(STALE_AGENT_DESKTOP);
+		};
 		return new Proxy(session, {
 			get: (target, property) => {
+				checkGeneration();
 				this.#checkEscape();
 				const value = Reflect.get(target, property, target);
 				if (typeof value !== "function") return value;
 				return (...args: unknown[]): unknown => {
+					checkGeneration();
 					this.#checkEscape();
 					const result = Reflect.apply(value, target, args);
 					if (!(result instanceof Promise)) return result;
@@ -2483,6 +2641,13 @@ export class ComputerWorkerCore {
 						settled => {
 							// The call finished and its input went out; the stop ends the run after it.
 							this.#checkEscape(undefined, ESCAPE_AFTER_CALL_MESSAGE);
+							if (
+								generation !== undefined &&
+								generation === this.#agentGeneration &&
+								property === "listWindows"
+							) {
+								this.#agentDesktop.rememberWindows(settled as DesktopWindow[]);
+							}
 							return settled;
 						},
 						async error => {
@@ -2521,9 +2686,9 @@ export class ComputerWorkerCore {
 	 * stays first and intact. Aborts and sessions that never started are returned unchanged. The state is read
 	 * without queuing, since the failure may be a native request that hangs.
 	 */
-	#withScreenState(payload: RunErrorPayload): RunErrorPayload {
-		if (payload.isAbort || !this.#session) return payload;
-		const notice = screenStateNotice(this.#session.screenState);
+	#withScreenState(payload: RunErrorPayload, session: NativeDesktopSession | undefined): RunErrorPayload {
+		if (payload.isAbort || !session) return payload;
+		const notice = screenStateNotice(session.screenState);
 		if (!notice) return payload;
 		const message = payload.message ? `${payload.message}\n${notice}` : notice;
 		const stack =
@@ -2541,8 +2706,15 @@ export class ComputerWorkerCore {
 			return;
 		}
 		try {
-			const session = await this.#ensureSession(message.session, message.escape);
-			this.#transport.send({ type: "capabilities", id: message.id, ok: true, capabilities: session.capabilities });
+			const session = message.session.agentDesktop
+				? await this.#ensureAgentSession(message.session, message.escape)
+				: await this.#ensureSession(message.session, message.escape);
+			this.#transport.send({
+				type: "capabilities",
+				id: message.id,
+				ok: true,
+				capabilities: this.#readCapabilities(session, message.session.agentDesktop === true),
+			});
 		} catch (error) {
 			const payload = errorPayload(error instanceof ToolAbortError ? error : nativeError(error));
 			this.#sendError("capabilities", message.id, payload);
@@ -2595,9 +2767,13 @@ export class ComputerWorkerCore {
 	): Promise<ControlVerdict> {
 		throwIfAborted(active.signal);
 		// A local confirmation must never appear beside agent-drawn marks that could frame or mislead it.
-		if (this.#resources.presentation && this.#session) {
-			this.#resources.presentation = undefined;
+		if (this.#hostBindings.resources.presentation && this.#session) {
+			this.#hostBindings.resources.presentation = undefined;
 			await this.#session.dismissCanvas();
+		}
+		if (this.#agentBindings.resources.presentation && this.#agentSession) {
+			this.#agentBindings.resources.presentation = undefined;
+			await this.#agentSession.dismissCanvas();
 		}
 		const timeoutMs = Math.max(0, Math.floor(answerDeadline - performance.now()));
 		const verdict = await this.#request(active, "computer-control", id => ({
@@ -2627,8 +2803,13 @@ export class ComputerWorkerCore {
 		return context;
 	};
 
-	#createDesktopScope(session: NativeDesktopSession): object {
-		const getContext = this.#currentRunContext;
+	#createDesktopScope(session: NativeDesktopSession, agent: boolean): object {
+		const getContext = (): ComputerRunContext => {
+			const context = this.#currentRunContext();
+			if ((context.snapshot.agentDesktop === true) !== agent)
+				throw new ToolError("Desktop handle belongs to a different desktop; resolve it on the current desktop");
+			return context;
+		};
 		const makeWin = (window: DesktopWindow): Win => new Win(session, getContext, window);
 		const el = (node: AxNode | null | undefined): El | null => (node ? new El(session, getContext, node) : null);
 		const screen = (id: string, label: string): Win =>
@@ -2684,10 +2865,10 @@ export class ComputerWorkerCore {
 					throw new ToolError("Expected a window id");
 				return new WindowAccess(session, getContext, id);
 			},
-			capabilities: (): DesktopCapabilities => {
+			capabilities: (): ComputerCapabilities => {
 				throwIfAborted(getContext().signal);
 				try {
-					return session.capabilities;
+					return this.#readCapabilities(session, agent);
 				} catch (error) {
 					throw nativeError(error);
 				}
@@ -2807,7 +2988,27 @@ export class ComputerWorkerCore {
 			apps: {
 				list: async (options?: ApplicationQuery): Promise<Application[]> => {
 					strictOptions(options, applicationQueryKeys, "apps.list");
-					return nativeRead(getContext, () => session.listApplications(options));
+					if (!agent) return nativeRead(getContext, () => session.listApplications(options));
+					const { signal } = getContext();
+					const { query, runningOnly } = options ?? {};
+					const applications = await nativeCall(signal, () => session.listApplications({ query }));
+					const windows = await nativeCall(signal, () => session.listWindows());
+					return applications
+						.map(application => {
+							const identity = application.id.replace(/\.desktop$/, "").toLocaleLowerCase();
+							const window = windows.find(
+								window =>
+									window.app.toLocaleLowerCase() === identity ||
+									(window.pid !== undefined && window.pid === application.pid),
+							);
+							const { pid: _hostPid, ...inventory } = application;
+							return {
+								...inventory,
+								running: !!window,
+								...(window?.pid === undefined ? {} : { pid: window.pid }),
+							};
+						})
+						.filter(application => !runningOnly || application.running);
 				},
 				open: async (
 					id: string,
@@ -2838,11 +3039,83 @@ export class ComputerWorkerCore {
 					// A relative path names an item in the session's folder, not the omp process's.
 					const listed = async (value: string): Promise<boolean> =>
 						(await nativeCall(context.signal, () => session.listApplications())).some(
-							app => app.id === value || app.path === value,
+							app => app.id === value || (agent && app.id === `${value}.desktop`) || app.path === value,
 						);
 					const cwd = context.snapshot.cwd;
 					const target = await sessionPath(id, cwd, listed);
 					if (typeof open.app === "string") open.app = await sessionPath(open.app, cwd, listed);
+					if (agent) {
+						if (open.app !== undefined || open.reveal !== undefined)
+							throw new ToolError("Agent desktop apps.open does not support app or reveal on Linux");
+						const applications = await nativeCall(context.signal, () => session.listApplications());
+						const exact = applications.filter(app => app.id === target || app.path === target);
+						const ids = exact.length ? exact : applications.filter(app => app.id === `${target}.desktop`);
+						const name = target.toLowerCase();
+						let matches = ids.length ? ids : applications.filter(app => app.name.toLowerCase() === name);
+						if (matches.length === 0) {
+							// Mirror native resolution: ignore direction marks and BOM only after exact names.
+							const marks = /[\p{Bidi_Control}\uFEFF]/gu;
+							const unmarked = target.replace(marks, "").toLowerCase();
+							matches = applications.filter(app => app.name.replace(marks, "").toLowerCase() === unmarked);
+						}
+						if (matches.length > 1) throw new ToolError(`Ambiguous application: ${target}`);
+						const executable = matches.length ? undefined : (Bun.which(target) ?? undefined);
+						const resolvedExecutable = executable
+							? await fs.realpath(executable).catch(() => executable)
+							: undefined;
+						if (
+							matches.some(app => app.webBrowser) ||
+							(resolvedExecutable &&
+								applications.some(app => app.webBrowser && app.executable === resolvedExecutable))
+						) {
+							throw new ToolError("Agent desktop does not open browsers; use the browser tool for web tasks.");
+						}
+						const app =
+							matches[0] ??
+							(executable ? { id: target, name: target, path: executable, running: false } : undefined);
+						if (!app) throw new ToolError(`Application not found: ${target}`);
+						const beforeWindows = await nativeCall(context.signal, () => session.listWindows());
+						const before = new Set(beforeWindows.map(win => win.id));
+						const previous = beforeWindows.find(win => win.focused);
+						const launched = await nativeCall(context.signal, () =>
+							this.#agentDesktop.openApplication(app, executable),
+						);
+						const until = performance.now() + 3000;
+						do {
+							throwIfAborted(context.signal);
+							if (launched.exitCode !== null && launched.exitCode !== 0)
+								throw new ToolError(`Application ${target} exited with status ${launched.exitCode}`);
+							const windows = await nativeCall(context.signal, () => session.listWindows());
+							const shown =
+								windows.find(win => !before.has(win.id)) ??
+								windows.find(win => win.app.toLocaleLowerCase().includes(app.name.toLocaleLowerCase()));
+							if (shown) {
+								let current = shown;
+								if (
+									open.activate !== true &&
+									shown.focused &&
+									previous &&
+									windows.some(win => win.id === previous.id)
+								) {
+									await nativeCall(context.signal, () => session.raiseWindow(previous.id, shown.id));
+									current =
+										(await nativeCall(context.signal, () => session.listWindows())).find(
+											win => win.id === shown.id,
+										) ?? shown;
+								}
+								return {
+									...app,
+									running: true,
+									pid: shown.pid,
+									window: makeWin(current),
+								};
+							}
+							const remaining = until - performance.now();
+							if (remaining <= 0) break;
+							await waitForRun(Math.min(50, remaining), context.signal);
+						} while (performance.now() < until);
+						return { ...app, running: false, pid: undefined, window: null };
+					}
 					const { window: shown, ...application } = await nativeCall(context.signal, () =>
 						session.openApplication(target, open),
 					);
@@ -2872,7 +3145,9 @@ export class ComputerWorkerCore {
 						throw new ToolError("control.acquire requires a non-empty reason");
 					if (session.controlState().active) return { active: true };
 					const authority = context.resources.authority.signal;
-					const verdict = await context.confirm("control", `Purpose: ${quoted(options.reason)}`);
+					const verdict = agent
+						? "approved"
+						: await context.confirm("control", `Purpose: ${quoted(options.reason)}`);
 					throwIfAborted(context.signal);
 					if (authority.aborted) return { active: false, reason: "denied" };
 					if (verdict !== "approved") return { active: false, reason: verdict };
@@ -2881,10 +3156,10 @@ export class ComputerWorkerCore {
 				release: async (): Promise<void> => {
 					const context = getContext();
 					guardRun(context, "control.release");
-					this.#observations.clear();
-					this.#resources.gesture = undefined;
-					this.#resources.authority.abort(new ToolAbortError("Computer control released"));
-					this.#resources.authority = new AbortController();
+					context.observations.clear();
+					context.resources.gesture = undefined;
+					context.resources.authority.abort(new ToolAbortError("Computer control released"));
+					context.resources.authority = new AbortController();
 					await nativeCall(context.signal, () => session.releaseControl());
 				},
 				state: async (): Promise<{ active: boolean }> => {
@@ -2956,6 +3231,7 @@ export class ComputerWorkerCore {
 				read: async (): Promise<string> => {
 					const { signal } = getContext();
 					throwIfAborted(signal);
+					if (agent) return nativeCall(signal, () => this.#agentDesktop.clipboardRead());
 					// Clipboard access is part of the native desktop surface and remains
 					// outside the worker's readiness-only import graph.
 					const { readTextFromClipboard } = await import("../../utils/clipboard");
@@ -2967,17 +3243,18 @@ export class ComputerWorkerCore {
 					const context = getContext();
 					guardRun(context, "clipboard.write");
 					validateString(text, "clipboard.write(text)");
-					// Kept off the worker's readiness-only import graph, like `read`.
-					const { copyToClipboard } = await import("../../utils/clipboard");
-					// `copyToClipboard` queues behind the previous write; wait out this worker's own writes
-					// first, so the Escape check below is the last step before this one starts.
+					// Keep host clipboard loading out of the worker's readiness-only import graph.
+					const write = agent
+						? (value: string) => this.#agentDesktop.clipboardWrite(value)
+						: (await import("../../utils/clipboard")).copyToClipboard;
+					// Wait out our previous write so the Escape check is the last step before this one starts.
 					const previous = this.#clipboardWrite;
 					const { promise, resolve } = Promise.withResolvers<void>();
 					this.#clipboardWrite = promise;
 					try {
 						await previous;
 						guardRun(getContext(), "clipboard.write");
-						await copyToClipboard(text);
+						await write(text);
 					} finally {
 						resolve();
 					}
@@ -2992,11 +3269,17 @@ export class ComputerWorkerCore {
 		this.#closed = true;
 		this.#active?.ac.abort(new ToolAbortError());
 		try {
-			await this.#session?.close();
+			try {
+				await this.#desktopCommandQueue;
+				await this.#stopAgentDesktop();
+			} finally {
+				const session = this.#session ?? (await this.#sessionInit?.catch(() => undefined));
+				await session?.close();
+			}
 		} catch {
 			// Closing is best-effort; the worker is exiting and has no request to report this against.
 		} finally {
-			this.#canvasBases.clear();
+			this.#hostBindings.clear();
 			this.#session = undefined;
 			this.#guarded = undefined;
 			this.#sessionInit = undefined;

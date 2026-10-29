@@ -789,6 +789,7 @@ fn window_metadata(dictionary: &WindowDictionary) -> Option<(u32, DesktopWindow)
 		width,
 		height,
 		focused: false,
+		minimized: None,
 	}))
 }
 

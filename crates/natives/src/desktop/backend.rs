@@ -270,7 +270,7 @@ pub fn locate_element_click<B: Backend + ?Sized>(
 	element: &AxHandle,
 	click: &ClickOptions,
 ) -> CoreResult<(Target, PointerEvent)> {
-	let ax = backend.ax().ok_or_else(DesktopError::ax_unsupported)?;
+	let ax = backend.ax_result()?;
 	let bounds = ax
 		.props(element)?
 		.bounds
@@ -279,7 +279,7 @@ pub fn locate_element_click<B: Backend + ?Sized>(
 	let windows = backend.windows()?;
 	// Desktop refs and parent traversal can leave the snapshot's original
 	// window; only the live element can establish ownership.
-	let ax = backend.ax().ok_or_else(DesktopError::ax_unsupported)?;
+	let ax = backend.ax_result()?;
 	let target = Target::Window(ax.window_id(element, &windows)?);
 	let event = click.at(x, y);
 	super::cursor::announce_element_click(&event);
@@ -544,7 +544,7 @@ pub trait Backend: Send {
 		token: &OperationToken,
 	) -> CoreResult<ElementDelivery> {
 		let windows = self.windows()?;
-		let ax = self.ax().ok_or_else(DesktopError::ax_unsupported)?;
+		let ax = self.ax_result()?;
 		let target = Target::Window(ax.window_id(element, &windows)?);
 		ax.focus(element)?;
 		match input {
@@ -600,6 +600,14 @@ pub trait Backend: Send {
 		))
 	}
 	fn raise_window(&mut self, id: &str, token: &OperationToken) -> CoreResult<()>;
+	fn raise_window_if_active(
+		&mut self,
+		_id: &str,
+		_expected: &str,
+		_token: &OperationToken,
+	) -> CoreResult<()> {
+		Err(DesktopError::unsupported("conditional focus return is available only on KWin"))
+	}
 	fn ax(&mut self) -> Option<&mut dyn AxBackend>;
 	/// Before a read, waits until what `settle`'s input went to stops
 	/// changing ([`input_settle`]): bounded, ended by a cancel of `token`, and
@@ -620,6 +628,11 @@ pub trait Backend: Send {
 			|pause| token.wait(pause),
 		);
 		log::debug!("read after input waited {:?} to settle: {settled:?}", now.elapsed());
+	}
+
+	/// Accessibility backend or its initialization failure, when available.
+	fn ax_result(&mut self) -> CoreResult<&mut dyn AxBackend> {
+		self.ax().ok_or_else(DesktopError::ax_unsupported)
 	}
 }
 

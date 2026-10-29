@@ -303,15 +303,16 @@ mod tests {
 
 	fn window() -> DesktopWindow {
 		DesktopWindow {
-			id:      "w".into(),
-			title:   "document".into(),
-			app:     "editor".into(),
-			pid:     Some(42),
-			x:       0,
-			y:       0,
-			width:   100,
-			height:  60,
-			focused: true,
+			minimized: None,
+			id:        "w".into(),
+			title:     "document".into(),
+			app:       "editor".into(),
+			pid:       Some(42),
+			x:         0,
+			y:         0,
+			width:     100,
+			height:    60,
+			focused:   true,
 		}
 	}
 
