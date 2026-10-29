@@ -308,6 +308,9 @@ export class SessionFocusController {
 			if (generation !== this.#attachGeneration) return;
 			this.ctx.updatePendingMessagesDisplay();
 			this.ctx.updateEditorBorderColor();
+			// The staged transcript replay happens before restoring live blocks and the new dock.
+			// Replay the settled view too, just like /redraw, so no stale terminal rows survive the switch.
+			this.ctx.shell.host?.replayHistory();
 			this.#reportViewChange(target);
 		} catch (error) {
 			if (generation === this.#attachGeneration) {
