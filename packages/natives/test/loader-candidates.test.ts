@@ -77,11 +77,14 @@ describe("native loader candidate resolution", () => {
 		);
 	});
 
-	it("prefers the platform leaf package, if installed, ahead of core nativeDir candidates", () => {
-		const leafPackageDir = "/app/node_modules/@oh-my-pi/pi-natives-linux-x64";
+	it.each([
+		["linux-x64", "x64", "baseline", "pi_natives.linux-x64-baseline.node"],
+		["android-arm64", "arm64", null, "pi_natives.android-arm64.node"],
+	] as const)("prefers the %s leaf to core nativeDir candidates", (tag, arch, variant, filename) => {
+		const leafPackageDir = `/app/node_modules/@oh-my-pi/pi-natives-${tag}`;
 		const nativeDir = "/app/node_modules/@oh-my-pi/pi-natives/native";
 		const execDir = "/app/node_modules/.bin";
-		const addonFilenames = getAddonFilenames({ tag: "linux-x64", arch: "x64", variant: "baseline" });
+		const addonFilenames = getAddonFilenames({ tag, arch, variant });
 		const resolve = (leaf?: string) =>
 			resolveLoaderCandidates({
 				addonFilenames,
@@ -94,11 +97,9 @@ describe("native loader candidate resolution", () => {
 			});
 
 		const candidates = resolve(leafPackageDir);
-		const leafBaseline = path.join(leafPackageDir, "pi_natives.linux-x64-baseline.node");
-		expect(candidates).toContain(leafBaseline);
-		expect(candidates.indexOf(leafBaseline)).toBeLessThan(
-			candidates.indexOf(path.join(nativeDir, "pi_natives.linux-x64-baseline.node")),
-		);
+		const leafIndex = candidates.indexOf(path.join(leafPackageDir, filename));
+		expect(leafIndex).toBeGreaterThanOrEqual(0);
+		expect(leafIndex).toBeLessThan(candidates.indexOf(path.join(nativeDir, filename)));
 		expect(resolve()).toEqual(
 			addonFilenames.flatMap(filename => [path.join(nativeDir, filename), path.join(execDir, filename)]),
 		);

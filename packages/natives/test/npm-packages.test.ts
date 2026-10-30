@@ -5,7 +5,15 @@ import { useTempDirs } from "./helpers/tnatives1";
 
 const tempDir = useTempDirs();
 const LEAF_FILES = ["*.node", "README.md", "LICENSE", "THIRD-PARTY-NOTICES.txt"];
-const ALL_TAGS = ["linux-x64", "linux-arm64", "darwin-x64", "darwin-arm64", "win32-x64", "win32-arm64"];
+const ALL_TAGS = [
+	"linux-x64",
+	"linux-arm64",
+	"android-arm64",
+	"darwin-x64",
+	"darwin-arm64",
+	"win32-x64",
+	"win32-arm64",
+];
 
 /** A natives package dir at version 15.5.15 holding `files` (relative path → contents). */
 async function packageWith(files: Record<string, string>, packageDir = tempDir("pi-natives-npm-")): Promise<string> {
@@ -39,6 +47,7 @@ describe("generated native npm leaf packages", () => {
 			"pi_natives.linux-x64-baseline.node",
 			"pi_natives.linux-x64-modern.node",
 			"pi_natives.linux-arm64.node",
+			"pi_natives.android-arm64.node",
 			"pi_natives.darwin-x64-baseline.node",
 			"pi_natives.darwin-arm64.node",
 			"pi_natives.win32-x64-baseline.node",
@@ -59,6 +68,15 @@ describe("generated native npm leaf packages", () => {
 		expect("exports" in manifest).toBe(false);
 		expect(await leafFile("LICENSE").text()).toBe("MIT payload\n");
 		expect(await leafFile("THIRD-PARTY-NOTICES.txt").text()).toBe("Notice payload\n");
+		const android = Bun.file(path.join(packageDir, "npm/android-arm64/package.json"));
+		expect(await android.json()).toMatchObject({
+			os: ["android"],
+			cpu: ["arm64"],
+			main: "./pi_natives.android-arm64.node",
+		});
+		expect(await Bun.file(path.join(packageDir, "npm/android-arm64/pi_natives.android-arm64.node")).text()).toBe(
+			"pi_natives.android-arm64.node",
+		);
 	});
 
 	it("refuses to stand in another notice for the natives package's own", async () => {
