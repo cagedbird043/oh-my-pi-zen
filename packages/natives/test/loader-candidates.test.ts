@@ -65,11 +65,11 @@ describe("native loader candidate resolution", () => {
 		);
 	});
 
-	it("prefers the platform leaf package, if installed, ahead of core nativeDir candidates", () => {
-		const leafPackageDir = "/app/node_modules/@oh-my-pi/pi-natives-linux-x64";
+	it.each(["linux-x64", "android-arm64"])("prefers the %s leaf to core nativeDir candidates", tag => {
+		const leafPackageDir = `/app/node_modules/@oh-my-pi/pi-natives-${tag}`;
 		const nativeDir = "/app/node_modules/@oh-my-pi/pi-natives/native";
 		const execDir = "/app/node_modules/.bin";
-		const addonFilename = "pi_natives.linux-x64.node";
+		const addonFilename = `pi_natives.${tag}.node`;
 		const resolve = (leaf?: string) =>
 			resolveLoaderCandidates({
 				addonFilename,
