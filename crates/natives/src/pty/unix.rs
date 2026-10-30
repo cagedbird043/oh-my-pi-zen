@@ -51,9 +51,9 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 			if libc::setsid() == -1 {
 				return Err(io::Error::last_os_error());
 			}
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "android"))]
 			let controlling = libc::ioctl(0, libc::TIOCSCTTY, 0);
-			#[cfg(not(target_os = "linux"))]
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
 			let controlling = libc::ioctl(0, libc::c_ulong::from(libc::TIOCSCTTY), 0);
 			if controlling == -1 {
 				return Err(io::Error::last_os_error());
@@ -74,10 +74,10 @@ fn directory<'a>(cwd: Option<&'a Path>, env: &'a Env) -> Option<&'a Path> {
 }
 
 /// Signals there are (numbered from 1).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const SIGNALS: libc::c_int = 65;
 /// Signals there are (numbered from 1).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 const SIGNALS: libc::c_int = 32;
 
 /// Marks every descriptor above the standard three close-on-exec in the
@@ -90,14 +90,14 @@ struct Seal {
 	listed:  Vec<libc::proc_fdinfo>,
 	/// Past the highest descriptor the child may hold, for marking them one
 	/// by one when it cannot list them.
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	ceiling: libc::c_int,
 }
 
 impl Seal {
 	#[cfg_attr(
-		target_os = "linux",
-		allow(clippy::missing_const_for_fn, reason = "Linux reserves nothing")
+		any(target_os = "linux", target_os = "android"),
+		allow(clippy::missing_const_for_fn, reason = "the procfs path reserves nothing")
 	)]
 	fn new() -> Self {
 		#[cfg(target_os = "macos")]
@@ -111,7 +111,7 @@ impl Seal {
 			// Room for twice as many as are open now.
 			Vec::with_capacity(entries * 2 + 64)
 		};
-		#[cfg(not(target_os = "linux"))]
+		#[cfg(not(any(target_os = "linux", target_os = "android")))]
 		let ceiling = {
 			let mut current = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
 			// SAFETY: getrlimit fills the struct the pointer names.
@@ -124,7 +124,7 @@ impl Seal {
 		Self {
 			#[cfg(target_os = "macos")]
 			listed,
-			#[cfg(not(target_os = "linux"))]
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
 			ceiling,
 		}
 	}
@@ -133,19 +133,17 @@ impl Seal {
 	///
 	/// # Safety
 	/// Only in the forked child before `exec`.
-	#[cfg(target_os = "linux")]
-	#[allow(clippy::unused_self, reason = "Linux lists the descriptors itself; nothing is reserved")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	#[allow(clippy::unused_self, reason = "the procfs path reserves nothing")]
 	unsafe fn apply(&mut self) {
-		let first: libc::c_uint = 3;
 		// SAFETY: system calls on the child's own descriptors.
 		unsafe {
 			// Linux 5.11.
-			if libc::syscall(
-				libc::SYS_close_range,
-				first,
-				libc::c_uint::MAX,
-				libc::CLOSE_RANGE_CLOEXEC,
-			) == 0
+			// Android app seccomp filters can reject syscalls unknown to the
+			// platform.
+			#[cfg(target_os = "linux")]
+			if libc::syscall(libc::SYS_close_range, 3u32, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC)
+				== 0
 			{
 				return;
 			}
@@ -157,7 +155,7 @@ impl Seal {
 	///
 	/// # Safety
 	/// Only in the forked child before `exec`.
-	#[cfg(not(target_os = "linux"))]
+	#[cfg(not(any(target_os = "linux", target_os = "android")))]
 	unsafe fn apply(&mut self) {
 		// SAFETY: `proc_pidinfo` fills the room `new` reserved at most to its
 		// size; `fcntl` on descriptor numbers (a closed one fails harmlessly).
@@ -201,7 +199,7 @@ impl Seal {
 ///
 /// # Safety
 /// Only in the forked child before `exec`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 unsafe fn mark_listed() {
 	// SAFETY: `open`, `getdents64` into a local buffer it fills at most to
 	// its length, `fcntl` and `close`.
