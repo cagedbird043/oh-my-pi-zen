@@ -211,6 +211,34 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 	afterEach(() => mock.restore());
 
+	it("retries gateway HTTP/2 stream failures before output", () => {
+		const recovery = new TurnRecovery(createHost());
+		const message = msg([], {
+			errorMessage: "Error Code upstream_http2_stream_error: Upstream HTTP/2 stream failed",
+		});
+
+		expect(recovery.isRetryableError(message)).toBe(true);
+	});
+
+	it("keeps stream parameter 4xx errors terminal", () => {
+		const recovery = new TurnRecovery(createHost());
+		const message = msg([], {
+			errorStatus: 400,
+			errorMessage: "400 invalid_request_error: parameter 'stream' must be a boolean",
+		});
+
+		expect(recovery.isRetryableError(message)).toBe(false);
+	});
+
+	it("does not replay committed text after a gateway HTTP/2 stream failure", () => {
+		const recovery = new TurnRecovery(createHost());
+		const message = msg([{ type: "text", text: "Already delivered" }], {
+			errorMessage: "Error Code upstream_http2_stream_error: Upstream HTTP/2 stream failed",
+		});
+
+		expect(recovery.isRetryableError(message)).toBe(false);
+	});
+
 	describe("fallback application races", () => {
 		function fallbackSetup(blockOn: "reconcile" | "event") {
 			const state = {
