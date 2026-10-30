@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as url from "node:url";
@@ -24,6 +24,36 @@ const ENTRY_PATH_EXPORT = [
 ];
 
 describe("legacy-pi in-place module loading (issue #1674)", () => {
+	it("loads the extension without resolving erased import and export declarations", async () => {
+		const dir = await writePackage({
+			"package.json": ESM_ROOT,
+			"index.ts": [
+				'import type { Missing } from "@omp-startup-missing/types";',
+				'export type * from "@omp-startup-missing/exports";',
+				'import type { HookAPI } from "@oh-my-pi-zen/pi-coding-agent/extensibility/hooks";',
+				'import "./side-effect.ts";',
+				'export { marker } from "./value.ts";',
+			].join("\n"),
+			"side-effect.ts": 'throw new Error("runtime side effect reached");',
+			"value.ts": 'export const marker = "runtime loaded";',
+		});
+		const attempts: string[] = [];
+		const resolve = Bun.resolveSync.bind(Bun);
+		const resolveSpy = spyOn(Bun, "resolveSync").mockImplementation((specifier, from) => {
+			if (specifier.startsWith("@omp-startup-missing/") || specifier.endsWith("/extensibility/hooks")) {
+				attempts.push(specifier);
+				throw new Error(`erased dependency was resolved: ${specifier}`);
+			}
+			return resolve(specifier, from);
+		});
+		try {
+			await expect(loadLegacy(dir)).rejects.toThrow("runtime side effect reached");
+			expect(attempts).toEqual([]);
+		} finally {
+			resolveSpy.mockRestore();
+		}
+	});
+
 	it("resolves package patterns by prefix specificity before suffix length", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({
