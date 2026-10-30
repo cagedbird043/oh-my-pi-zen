@@ -51,27 +51,42 @@ describe("auth gateway images", () => {
 
 	it("translates OpenAI generations and returns the OpenAI image wire response", async () => {
 		await using gw = await imageGateway(imageModel("openai", "gpt-image-test"), () =>
-			imageAnswer({ created: 1, usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 } }),
+			imageAnswer({
+				created: 1,
+				data: [{ b64_json: IMAGE_DATA, size: "17x23", quality: "medium" }],
+				usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 },
+			}),
 		);
 		const response = await gw.post("/v1/images/generations", {
 			model: "openai/gpt-image-test",
 			prompt: "paint a lighthouse",
 			n: 2,
 			size: "1536x1024",
+			background: "transparent",
+			quality: "low",
 			response_format: "b64_json",
 		});
 		expect(response.status).toBe(200);
-		expect(gw.calls).toMatchObject([
-			{
+		expect(gw.calls).toHaveLength(2);
+		for (const call of gw.calls) {
+			expect(call).toMatchObject({
 				url: "https://openai.example/v1/images/generations",
 				auth: "Bearer key-openai",
-				json: { model: "gpt-image-test", prompt: "paint a lighthouse", n: 2, size: "1536x1024" },
-			},
-		]);
-		expect(gw.calls[0].json).not.toHaveProperty("response_format");
+				json: {
+					model: "gpt-image-test",
+					prompt: "paint a lighthouse",
+					size: "1536x1024",
+					background: "transparent",
+					quality: "low",
+					output_format: "png",
+				},
+			});
+			expect(call.json).not.toHaveProperty("response_format");
+			expect(call.json).not.toHaveProperty("n");
+		}
 		expect(await response.json()).toMatchObject({
-			data: [{ b64_json: IMAGE_DATA }],
-			usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+			data: Array.from({ length: 2 }, () => ({ b64_json: IMAGE_DATA, size: "17x23", quality: "medium" })),
+			usage: { prompt_tokens: 22, completion_tokens: 14, total_tokens: 36 },
 		});
 	});
 
@@ -125,8 +140,19 @@ describe("auth gateway images", () => {
 			});
 			expect(response.status).toBe(200);
 			expect(gw.calls).toMatchObject([
-				{ url: "https://openrouter.example/v1/images", auth: "Bearer key-openrouter", json: body },
+				{
+					url: "https://openrouter.example/v1/images",
+					auth: "Bearer key-openrouter",
+					json: {
+						model: body.model,
+						prompt: body.prompt,
+						aspect_ratio: body.aspect_ratio,
+						image_size: body.image_size,
+						response_format: body.response_format,
+					},
+				},
 			]);
+			expect(gw.calls[0].json).not.toHaveProperty("n");
 			await response.json();
 			expect(recorded).toMatchObject([
 				{
