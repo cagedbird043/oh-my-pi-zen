@@ -5,15 +5,20 @@ import {
 	type FetchImpl,
 	type GeneratedImage,
 	generateImage,
-	type ImageContent,
 	type ImageGenerationRequest,
 	type ImageGenerationResult,
 	isImageGenerationApi,
 	type Model,
 } from "@oh-my-pi/pi-ai";
-import { MediaJobUnsettledError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import {
+	MediaJobUnsettledError,
+	OAuthError,
+	ProviderHttpError,
+	ProviderResponseError,
+	ValidationError,
+} from "@oh-my-pi/pi-ai/error";
 import { getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
-import { isEnoent, logger, parseImageMetadata, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, parseImageMetadata, ptree, truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
@@ -22,6 +27,8 @@ import { settings, type Settings } from "../config/settings";
 import type { MediaContext } from "./media-context";
 import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
+import { cfgRetryFallbackChains } from "../session/settings";
+import type { MediaFile } from "./media/types";
 import { mediaDestination } from "./media-files";
 import { withJobFollowUp } from "./media-job";
 import { resolveReadPath, specialFileKind } from "./path-utils";
@@ -57,6 +64,8 @@ export interface ImageParams {
 	changes?: string[];
 	aspect_ratio?: string;
 	image_size?: string;
+	background?: ImageGenerationRequest["background"];
+	quality?: ImageGenerationRequest["quality"];
 	images?: ImageInput[];
 	model?: string;
 	output_path?: string;
@@ -71,6 +80,8 @@ export interface ImageDetails {
 	model: string;
 	imageCount: number;
 	imagePaths: string[];
+	files: Array<MediaFile & { quality?: string }>;
+	failures: Array<{ model: string; reason: string }>;
 	responseText?: string;
 	usage?: ImageGenerationResult["usage"];
 	adjustments?: string[];
@@ -78,7 +89,7 @@ export interface ImageDetails {
 
 /** An image request's tool content and structured details. */
 export interface ImageOutcome {
-	content: (ImageContent | { type: "text"; text: string })[];
+	content: { type: "text"; text: string }[];
 	details: ImageDetails;
 }
 
@@ -160,6 +171,7 @@ function resolveHostedImageCarrier(
 	selectedModel: Model,
 	activeModel: Model | undefined,
 ): Model | undefined {
+	if (selectedModel.hostedImage) return selectedModel;
 	if (activeModel?.provider === selectedModel.provider && activeModel.hostedImage) return activeModel;
 	let carrier: Model | undefined;
 	let carrierInput = Infinity;
@@ -174,31 +186,27 @@ function resolveHostedImageCarrier(
 	return carrier;
 }
 
-/**
- * Default image candidates: explicit role entries first, then the session's
- * own provider (its `imageModel` swap, then the session model itself when it
- * carries the hosted image tool), then the remaining built-in chain.
- */
-function defaultImageCandidates(chain: RoleChainCandidate[], sessionModel: Model | undefined, pool: Model[]): Model[] {
-	const sessionCandidates = sessionModel
-		? [
-				resolveConfiguredModelTarget(sessionModel.imageModel, sessionModel, pool),
-				sessionModel.hostedImage ? sessionModel : undefined,
-			]
-		: [];
-	const ordered = [
-		...chain.filter(candidate => candidate.explicit).map(candidate => candidate.model),
-		...sessionCandidates,
-		...chain.filter(candidate => !candidate.explicit).map(candidate => candidate.model),
-	];
-	const seen = new Set<string>();
-	return ordered.filter((model): model is Model => {
-		if (!model) return false;
-		const key = `${model.provider}/${model.id}`;
-		if (seen.has(key)) return false;
-		seen.add(key);
-		return true;
-	});
+/** A configured chain owns all fallback decisions. Only automatic selection prefers the session provider. */
+function defaultImageCandidates(
+	config: Settings,
+	sessionModel: Model | undefined,
+	pool: Model[],
+): RoleChainCandidate[] {
+	const chain = resolveRoleChain("image", config, pool);
+	if (!sessionModel || Object.hasOwn(config.getModelRoles(), "image") || cfgRetryFallbackChains.get(config).image)
+		return chain;
+	const swap = resolveConfiguredModelTarget(sessionModel.imageModel, sessionModel, pool);
+	const ordered: RoleChainCandidate[] = [];
+	if (swap) ordered.push({ model: swap, explicit: false });
+	if (sessionModel.hostedImage) ordered.push({ model: sessionModel, explicit: false });
+	if (!ordered.length) return chain;
+	for (const candidate of chain) {
+		const { provider, id } = candidate.model;
+		if (swap?.provider === provider && swap.id === id) continue;
+		if (sessionModel.hostedImage && sessionModel.provider === provider && sessionModel.id === id) continue;
+		ordered.push(candidate);
+	}
+	return ordered;
 }
 
 /**
@@ -213,14 +221,16 @@ export function imageAvailability(
 	const offline = cfgOffline.get(settingsInstance);
 	const usable = (model: Model): boolean => {
 		if (offline && model.provider !== sessionModel?.provider) return false;
-		if (!registry.hasConfiguredAuth(model)) return false;
 		if (!isImageGenerationApi(model.api)) return false;
-		if (model.api !== "openai-responses" && model.api !== "openai-codex-responses") return true;
-		return model.hostedImage !== undefined || resolveHostedImageCarrier(registry, model, sessionModel) !== undefined;
+		const credentialModel =
+			model.api === "openai-responses" || model.api === "openai-codex-responses"
+				? resolveHostedImageCarrier(registry, model, sessionModel)
+				: model;
+		return credentialModel !== undefined && registry.hasConfiguredAuth(credentialModel);
 	};
 	const pool = roleCandidatePool("image", settingsInstance, registry);
-	const defaults = defaultImageCandidates(resolveRoleChain("image", settingsInstance, pool), sessionModel, pool);
-	if (defaults.some(usable)) return "default";
+	const defaults = defaultImageCandidates(settingsInstance, sessionModel, pool);
+	if (defaults.some(({ model }) => usable(model))) return "default";
 	return pool.some(usable) ? "explicit" : undefined;
 }
 
@@ -302,15 +312,16 @@ async function buildToolResult(
 	model: Model,
 	generated: ImageGenerationResult,
 	requestedSize: string | undefined,
-	options: { outputPath?: string; cwd: string; outputFormat?: string; call?: string },
+	options: {
+		outputPath?: string;
+		cwd: string;
+		outputFormat?: string;
+		call?: string;
+		failures: ImageDetails["failures"];
+	},
 ): Promise<ImageOutcome> {
 	// Hosted backends may run a different model than the selected catalog entry; report what actually ran.
 	const ranModel = generated.model ?? model.id;
-	if (generated.images.length === 0) {
-		throw new ToolError(
-			`${model.provider}/${ranModel} returned no image.${generated.text ? `\n\n${generated.text}` : ""}`,
-		);
-	}
 	const format = normalizeImageFormat(options.outputFormat) ?? outputPathFormat(options.outputPath);
 	const sizedImages = await Promise.all(generated.images.map(image => atRequestedSize(image, requestedSize)));
 	const adjustments = sizedImages.filter(entry => entry.resampled).map(entry => `size: resampled ${entry.resampled}`);
@@ -321,30 +332,46 @@ async function buildToolResult(
 		),
 	};
 	const destination = await mediaDestination(options.outputPath, options.cwd, options.call ?? "image");
-	const imagePaths: string[] = [];
+	const stem = options.outputPath ? "image" : `image-${crypto.randomUUID()}`;
+	const files: ImageDetails["files"] = [];
 	for (const [index, image] of result.images.entries()) {
-		const file = await destination("image", index, MIME_EXTENSIONS[image.mimeType] ?? ".png");
+		const bytes = Buffer.from(image.data, "base64");
+		const metadata = parseImageMetadata(bytes);
+		const contentType = metadata?.mimeType ?? image.mimeType;
+		const file = await destination(stem, index, MIME_EXTENSIONS[contentType] ?? ".png");
 		await fs.mkdir(path.dirname(file), { recursive: true });
-		await Bun.write(file, Buffer.from(image.data, "base64"));
-		imagePaths.push(file);
+		await Bun.write(file, bytes);
+		files.push({
+			path: file,
+			size: bytes.length,
+			contentType,
+			field: `images[${index}]`,
+			width: metadata?.width,
+			height: metadata?.height,
+			quality: image.quality,
+		});
 	}
 	const modelLine =
 		ranModel === model.id ? `Model: ${ranModel}` : `Model: ${ranModel} (catalog entry ${model.provider}/${model.id})`;
-	const lines = [`Provider: ${model.provider}`, modelLine, `Generated ${imagePaths.length} image(s):`];
-	for (const [index, imagePath] of imagePaths.entries()) {
-		const { size, quality } = result.images[index] ?? {};
-		const meta = [size, quality && `quality ${quality}`].filter(Boolean).join(", ");
-		lines.push(meta ? `  ${imagePath} (${meta})` : `  ${imagePath}`);
+	const lines = [`Provider: ${model.provider}`, modelLine, `Generated ${files.length} image(s):`];
+	for (const [index, file] of files.entries()) {
+		const size = file.width && file.height ? `${file.width}x${file.height}` : result.images[index]?.size;
+		lines.push(`  ${file.path} (${size ?? "size unreported"}, quality ${file.quality ?? "unreported"})`);
+	}
+	if (options.failures.length) {
+		const reasons = options.failures.map(failure => `${failure.model} failed: ${failure.reason}`);
+		lines.push(`Completed by ${model.provider}/${model.id} after ${reasons.join("; ")}`);
 	}
 	if (result.text) lines.push("", result.text.trim());
-	const images = result.images.map(({ data, mimeType }): ImageContent => ({ type: "image", data, mimeType }));
 	return {
-		content: [{ type: "text", text: lines.join("\n") }, ...images],
+		content: [{ type: "text", text: lines.join("\n") }],
 		details: {
 			provider: model.provider,
 			model: ranModel,
 			imageCount: result.images.length,
-			imagePaths,
+			imagePaths: files.map(file => file.path),
+			files,
+			failures: options.failures,
 			responseText: result.text,
 			usage: result.usage,
 			...(adjustments.length > 0 && { adjustments }),
@@ -365,78 +392,68 @@ export function generateImageMedia(
 ): Promise<ImageOutcome> {
 	return untilAborted(signal, async () => {
 		const sessionId = ctx.sessionManager.getSessionId();
-		const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 		const effectiveSettings = ctx.settings ?? settings;
 		const registry = ctx.modelRegistry;
 		const pool = roleCandidatePool("image", effectiveSettings, registry);
-		let candidates: Model[];
+		let candidates: RoleChainCandidate[];
 		if (params.model) {
 			const selected = resolveModelRoleValue(params.model, pool, { settings: effectiveSettings }).model;
 			if (!selected) throw new Error(`Image model selector did not match an available image model: ${params.model}`);
-			candidates = [selected];
+			candidates = [{ model: selected, explicit: true }];
 		} else {
-			candidates = defaultImageCandidates(resolveRoleChain("image", effectiveSettings, pool), ctx.model, pool);
+			candidates = defaultImageCandidates(effectiveSettings, ctx.model, pool);
 		}
 
-		const failures: ProviderHttpError[] = [];
-		const skipped: string[] = [];
+		const failures: ImageDetails["failures"] = [];
+		const errors: Error[] = [];
 		const offline = cfgOffline.get(effectiveSettings);
 		const activeProvider = ctx.model?.provider;
-		const authenticated = async (model: Model) =>
-			isAuthenticated(await registry.getApiKey(model, sessionId, { signal: requestSignal }));
-		let inputImages: ImageGenerationRequest["inputImages"];
-		for (const model of candidates) {
+		const count = params.count ?? 1;
+		if (!Number.isInteger(count) || count < 1 || count > 4)
+			throw new ToolError("Image count must be between 1 and 4");
+		if (
+			params.background === "transparent" &&
+			(normalizeImageFormat(params.output_format) ?? outputPathFormat(params.output_path)) === "jpeg"
+		)
+			throw new ToolError("Transparent images require PNG or WebP output.");
+		const request: ImageGenerationRequest = {
+			prompt: assemblePrompt(params),
+			aspectRatio: params.aspect_ratio,
+			imageSize: params.image_size,
+			background: params.background ?? "auto",
+			quality: params.quality ?? "high",
+			count,
+		};
+		for (const { model, replaces } of candidates) {
+			if (replaces) failures.push({ model: replaces, reason: "Configured model unavailable" });
 			const label = `${model.provider}/${model.id}`;
 			if (offline && (!activeProvider || model.provider !== activeProvider)) {
-				skipped.push(`${label} (offline provider restriction)`);
+				failures.push({ model: label, reason: "Offline provider restriction" });
+				continue;
+			}
+			const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
+			const hosted = model.api === "openai-responses" || model.api === "openai-codex-responses";
+			const carrier = hosted ? resolveHostedImageCarrier(registry, model, ctx.model) : undefined;
+			if (hosted && !carrier) {
+				failures.push({ model: label, reason: "Hosted chat carrier unavailable" });
 				continue;
 			}
 			if (!isImageGenerationApi(model.api)) {
-				logger.warn("Skipping unsupported image model API", {
-					provider: model.provider,
-					model: model.id,
-					api: model.api,
-				});
-				skipped.push(`${label} (unsupported ${model.api})`);
+				failures.push({ model: label, reason: `Unsupported image API: ${model.api}` });
 				continue;
 			}
-			if (!(await authenticated(model))) {
-				skipped.push(`${label} (credentials unavailable)`);
+			if (request.background === "transparent" && !hosted && model.api !== "openai-images") {
+				failures.push({ model: label, reason: `Image API ${model.api} cannot guarantee transparent backgrounds` });
 				continue;
 			}
-
-			let carrier: Model | undefined;
-			if (model.api === "openai-responses" || model.api === "openai-codex-responses") {
-				carrier = model.hostedImage ? model : resolveHostedImageCarrier(registry, model, ctx.model);
-				if (!carrier) {
-					skipped.push(`${label} (hosted chat carrier unavailable)`);
-					continue;
-				}
-				if (offline && carrier.provider !== activeProvider) {
-					skipped.push(`${carrier.provider}/${carrier.id} (offline provider restriction)`);
-					continue;
-				}
-				if (!(await authenticated(carrier))) {
-					skipped.push(`${label} (carrier credentials unavailable)`);
-					continue;
-				}
-			}
-
-			if (!inputImages) {
-				inputImages = [];
+			if (!request.inputImages) {
+				request.inputImages = [];
 				for (const input of params.images ?? []) {
-					inputImages.push(
+					request.inputImages.push(
 						await resolveInputImage(input, ctx.sessionManager.getCwd(), ctx.fetch ?? fetch, requestSignal),
 					);
 				}
 			}
-			const request: ImageGenerationRequest = {
-				prompt: assemblePrompt(params),
-				inputImages,
-				aspectRatio: params.aspect_ratio,
-				imageSize: params.image_size,
-				count: params.count ?? 1,
-			};
 			// The tool result's `details.usage` is display-only: session totals never sum it, so the request is
 			// journaled here. Usage only: the result already names the images. The context types its manager
 			// read-only; the session manager behind it journals, a worker child's snapshot view is skipped.
@@ -446,6 +463,10 @@ export function generateImageMedia(
 				usageOnly: true,
 			});
 			try {
+				if (!isAuthenticated(await registry.getApiKey(carrier ?? model, sessionId, { signal: requestSignal }))) {
+					failures.push({ model: label, reason: "Credentials unavailable" });
+					continue;
+				}
 				const started = performance.now();
 				const result = await generateImage(withRegistryHeaders(model, registry), request, {
 					apiKey: registry.resolver(carrier ?? model, sessionId),
@@ -465,30 +486,40 @@ export function generateImageMedia(
 					timestamp: Date.now(),
 					duration: Math.round(performance.now() - started),
 				});
+				if (!result.images.length)
+					throw new ProviderResponseError(`${label} returned no image.${result.text ? ` ${result.text}` : ""}`);
+				if (result.images.length !== count)
+					throw new ProviderResponseError(`Expected ${count} image(s); received ${result.images.length}`);
 				return buildToolResult(model, result, params.image_size, {
 					outputPath: params.output_path,
 					cwd: ctx.sessionManager.getCwd(),
 					outputFormat: params.output_format,
 					call: params.call_id,
+					failures,
 				});
 			} catch (error) {
 				// An unsettled job is billed: another candidate would pay for the image twice.
 				if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error);
-				if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;
-				failures.push(error);
+				if (error instanceof ProviderResponseError && error.kind === "content-blocked") throw error;
+				if (
+					requestSignal?.aborted ||
+					!(
+						error instanceof ProviderHttpError ||
+						error instanceof ProviderResponseError ||
+						error instanceof OAuthError ||
+						error instanceof ValidationError
+					)
+				)
+					throw error;
+				errors.push(error);
+				const reason = truncate(error.message.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS);
+				failures.push({ model: label, reason });
 			}
 		}
 
-		const attempted = candidates.map(model => `${model.provider}/${model.id}`).join(", ");
-		// 压平空白并截断每条 provider 错误；去掉句末句号，避免与统一补的标点叠成 `..`。
-		const reasons = failures.map(error =>
-			truncate(error.message.replace(/\s+/g, " ").trim(), MAX_FAILURE_REASON_CHARS).replace(/\.$/, ""),
+		const reasons = failures.map(({ model, reason }) =>
+			reason.startsWith(`${model} `) ? reason : `${model}: ${reason}`,
 		);
-		const failed = failures.length > 0 ? ` Failures: ${reasons.join("; ")}.` : "";
-		const suffix = skipped.length > 0 ? ` Skipped: ${skipped.join(", ")}.` : "";
-		throw new AggregateError(
-			failures,
-			`Image generation exhausted the resolved image chain${attempted ? `: ${attempted}` : ""}.${failed}${suffix}`,
-		);
+		throw new AggregateError(errors, `Image generation exhausted the resolved image chain. ${reasons.join("; ")}`);
 	});
 }

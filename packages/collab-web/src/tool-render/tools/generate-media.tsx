@@ -31,8 +31,8 @@ function isImageCall(args: Record<string, unknown>): boolean {
 function Summary(props: ToolRenderProps): ReactNode {
 	const { args } = props;
 	if (!isImageCall(args)) return <genericRenderer.Summary {...props} />;
-	const subject = str(args.subject);
-	const aspect = str(args.aspect_ratio);
+	const subject = str(args.subject ?? args.prompt);
+	const aspect = str(args.aspect_ratio ?? args.size);
 	const changes = Array.isArray(args.changes) ? args.changes.length : 0;
 	return (
 		<>
@@ -42,12 +42,17 @@ function Summary(props: ToolRenderProps): ReactNode {
 				args.subject !== undefined && <InvalidArg what="subject" />
 			)}{" "}
 			{aspect && <Badge>{aspect}</Badge>}
+			{typeof args.count === "number" && <Badge tone="accent">×{args.count}</Badge>}
 			{changes > 0 && <Badge tone="accent">edit ×{changes}</Badge>}
 		</>
 	);
 }
 
 const PROMPT_FIELDS = [
+	["prompt", "prompt"],
+	["size", "size"],
+	["background", "background"],
+	["quality", "quality"],
 	["subject", "subject"],
 	["action", "action"],
 	["scene", "scene"],

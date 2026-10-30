@@ -137,6 +137,7 @@ const active = catalogModel("xai", "grok-4.5", "openai-responses", "chat");
 const xaiGenerate = "https://xai.example/v1/images/generations";
 const codexImage = catalogModel("openai-codex", "gpt-image-2", "openai-codex-responses");
 const codexCarrier = catalogModel("openai-codex", "gpt-5.5", "openai-codex-responses", "chat");
+const relay = catalogModel("relay", "gpt-image-2", "openai-images");
 const completed = (output: object[]) => ({ type: "response.completed", response: { output } });
 const imageItem = (result: string) => ({ type: "image_generation_call", result });
 function codexResponse(...events: object[]) {
@@ -162,6 +163,140 @@ describe("image requests by catalog model", () => {
 		const { run, requests } = imageClient({ models: [first, xai, active], settings, activeModel: active });
 		expect((await run()).details?.provider).toBe("xai");
 		expect(requests.map(req => req.url)).toEqual([xaiGenerate]);
+	});
+
+	it("does not insert the active provider into a configured role chain", async () => {
+		const settings = Settings.isolated({
+			modelRoles: { image: "relay/gpt-image-2" },
+			"retry.fallbackChains": { image: [] },
+		});
+		const { run, requests } = imageClient({ models: [relay, active, xai], activeModel: active, settings }, () =>
+			Response.json({ error: { message: "no capacity" } }, { status: 503 }),
+		);
+		await expect(run()).rejects.toThrow("no capacity");
+		expect(requests.map(request => request.url)).toEqual(["https://relay.example/v1/images/generations"]);
+	});
+
+	it("reports configured selectors missing from the catalog when a replacement completes", async () => {
+		const { run } = imageClient({ models: [relay], settings: imageRole(first, relay) });
+		expect((await run()).details.failures).toEqual([
+			{ model: "deepinfra/first-image", reason: "Configured model unavailable" },
+		]);
+	});
+
+	it.each(["dall-e-2", "dall-e-3"])("skips %s before contacting it for transparent output", async id => {
+		const legacy = catalogModel("legacy", id, "openai-images");
+		const { run, requests } = imageClient({ models: [legacy, relay], settings: imageRole(legacy, relay) });
+		const result = await run({ background: "transparent" });
+		expect(requests.map(request => request.url)).toEqual(["https://relay.example/v1/images/generations"]);
+		expect(requests[0]?.body).toMatchObject({ background: "transparent", output_format: "png", quality: "high" });
+		expect(result.details.failures).toEqual([
+			{ model: `legacy/${id}`, reason: `Image model legacy/${id} does not support transparent backgrounds` },
+		]);
+	});
+
+	it("reports actual pixel dimensions, returned quality and usage without journaling image bytes", async () => {
+		const { ctx, run } = imageClient({ models: [relay], settings: imageRole(relay) }, () =>
+			Response.json({
+				data: [{ b64_json: REAL_PNG_DATA }],
+				size: "900x800",
+				quality: "medium",
+				usage: { input_tokens: 12, output_tokens: 34 },
+			}),
+		);
+		const result = await run({ quality: "high" });
+		expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("3x2, quality medium") }]);
+		expect(result.details.files[0]).toMatchObject({ width: 3, height: 2, quality: "medium" });
+		const usage = ctx.sessionManager.getEntries().filter(entry => entry.type === "model_usage");
+		expect(usage).toHaveLength(1);
+		expect(usage[0]).toMatchObject({
+			purpose: "image-gen",
+			role: "image",
+			provider: "relay",
+			usage: { input: 12, output: 34 },
+		});
+		expect(usage[0]?.completion).toBeUndefined();
+	});
+
+	it("keeps concurrent output paths distinct and labels missing quality as unreported", async () => {
+		const { run } = imageClient({ models: [relay], settings: imageRole(relay) });
+		const results = await Promise.all([run(), run()]);
+		expect(new Set(results.flatMap(result => result.details.imagePaths)).size).toBe(2);
+		for (const result of results) expect(result.content[0]?.text).toContain("quality unreported");
+	});
+
+	it.each([false, true])(
+		"isolates carrier and gateway credentials during fallback (gateway first: %s)",
+		async reverse => {
+			const primary = reverse ? relay : codexImage;
+			const fallback = reverse ? codexImage : relay;
+			const { run, requests } = imageClient(
+				{
+					models: [primary, fallback, codexCarrier],
+					settings: imageRole(primary, fallback),
+					credentials: { "openai-codex": "oauth-codex", relay: "relay-secret" },
+				},
+				index =>
+					index === 0
+						? Response.json({ error: { message: "temporarily unavailable" } }, { status: 503 })
+						: reverse
+							? codexResponse(completed([imageItem(REAL_PNG_DATA)]))
+							: imageResponse(),
+			);
+			const result = await run({ background: "transparent" });
+			expect(requests).toHaveLength(2);
+			const codex = requests[reverse ? 1 : 0]!;
+			expect(codex.headers.get("authorization")).toBe("Bearer oauth-codex");
+			expect(codex.body).toMatchObject({
+				model: codexCarrier.id,
+				tools: [{ background: "transparent", output_format: "png", quality: "high" }],
+			});
+			expect(requests[reverse ? 0 : 1]?.headers.get("authorization")).toBe("Bearer relay-secret");
+			expect(result.details.provider).toBe(fallback.provider);
+			expect(result.details.failures[0]?.reason).toContain("temporarily unavailable");
+			expect(result.content[0]?.text).toContain(
+				`Completed by ${fallback.provider}/${fallback.id} after ${primary.provider}/${primary.id} failed:`,
+			);
+		},
+	);
+
+	it("falls back on rejected Antigravity credentials", async () => {
+		const agy = catalogModel("antigravity-cli", "gemini-nano-banana-3", "antigravity-acp");
+		const { run, requests } = imageClient({
+			models: [agy, relay],
+			settings: imageRole(agy, relay),
+			credentials: { "antigravity-cli": "not an exported OAuth grant" },
+		});
+		const result = await run();
+		expect(requests.map(request => request.url)).toEqual(["https://relay.example/v1/images/generations"]);
+		expect(result.details.failures).toEqual([
+			{
+				model: "antigravity-cli/gemini-nano-banana-3",
+				reason: "Antigravity CLI credential data is not valid JSON; sign in again",
+			},
+		]);
+	});
+
+	it("loads image models and inherited URL, headers and credentials from models.yml", async () => {
+		const temp = TempDir.createSync("omp-image-model-");
+		try {
+			const configPath = path.join(temp.path(), "models.yml");
+			await Bun.write(
+				configPath,
+				"providers:\n  gateway:\n    baseUrl: https://gateway.example/v1\n    apiKey: fixture-gateway-key\n    headers:\n      X-Team: artwork\n    models:\n      - id: gpt-image-2\n        api: openai-images\n",
+			);
+			const registry = new ModelRegistry(createInMemoryAuthStorage(), configPath);
+			const loaded = registry.find("gateway", "gpt-image-2");
+			expect(loaded?.kind).toBe("image");
+			const { ctx, run, requests } = imageClient({ models: [], settings: imageRole(loaded!) });
+			ctx.modelRegistry = registry;
+			await run();
+			expect(requests[0]?.url).toBe("https://gateway.example/v1/images/generations");
+			expect(requests[0]?.headers.get("authorization")).toBe("Bearer fixture-gateway-key");
+			expect(requests[0]?.headers.get("x-team")).toBe("artwork");
+		} finally {
+			temp.removeSync();
+		}
 	});
 
 	it("uses an explicit model override ahead of the configured role", async () => {
@@ -255,7 +390,12 @@ describe("image requests by catalog model", () => {
 			settings: imageRole(primary, second),
 			credentials,
 		});
-		expect((await run()).details?.model).toBe("second-image");
+		const result = await run();
+		expect(result.details.model).toBe("second-image");
+		if (primary === first)
+			expect(result.details.failures).toEqual([
+				{ model: "deepinfra/first-image", reason: "Credentials unavailable" },
+			]);
 		expect(requests.map(req => req.url)).toEqual(["https://openrouter.example/v1/images"]);
 	});
 
@@ -289,22 +429,18 @@ describe("image requests by catalog model", () => {
 		expect(requests).toHaveLength(1);
 	});
 
-	it("falls back from missing OpenAI edits to generations, forwarding the selected model and references", async () => {
+	it("does not reroute missing edits to a generations endpoint that may ignore references", async () => {
 		const { run, requests } = imageClient({ models: [first], settings: imageRole(first) }, index =>
 			index === 0 ? new Response("missing edits", { status: 404 }) : imageResponse(),
 		);
-		await run({ images: input });
-		expect(requests.map(req => req.url)).toEqual([
-			"https://deepinfra.example/v1/images/edits",
-			"https://deepinfra.example/v1/images/generations",
-		]);
-		const [edit, fallback] = requests.map(req => req.body);
+		await expect(run({ images: input })).rejects.toThrow("missing edits");
+		expect(requests.map(req => req.url)).toEqual(["https://deepinfra.example/v1/images/edits"]);
+		const edit = requests[0]?.body;
 		expect(edit).toMatchObject({
 			model: "first-image",
 			images: [{ image_url: `data:image/png;base64,${PNG_DATA}` }],
 		});
 		expect(edit).not.toHaveProperty("input_references");
-		expect(fallback).toEqual(edit);
 	});
 
 	it("uses OpenRouter native images with edit references and response media types", async () => {
@@ -314,15 +450,14 @@ describe("image requests by catalog model", () => {
 		const result = await run({ images: input, aspect_ratio: "16:9" });
 		expect(requests[0]?.body).toMatchObject({
 			model: "second-image",
-			n: 1,
+			response_format: "b64_json",
 			aspect_ratio: "16:9",
 			input_references: [{ type: "image_url", image_url: { url: `data:image/png;base64,${PNG_DATA}` } }],
 		});
-		expect(result.content).toEqual([
-			expect.objectContaining({ type: "text" }),
-			{ type: "image", data: PNG_DATA, mimeType: "image/webp" },
-		]);
-		expect(result.details).toMatchObject({ imagePaths: [expect.any(String)] });
+		expect(requests[0]?.body).not.toHaveProperty("n");
+		expect(result.content).toEqual([expect.objectContaining({ type: "text" })]);
+		expect(result.details.files[0]).toMatchObject({ contentType: "image/webp" });
+		expect(fs.readFileSync(result.details.imagePaths[0]!).toString("base64")).toBe(PNG_DATA);
 	});
 
 	it("uses the selected Gemini catalog id and base URL", async () => {
@@ -380,7 +515,7 @@ describe("image requests by catalog model", () => {
 		expect(requests[0]?.body).toMatchObject({ model: "gpt-5.5", tools: [{ type: "image_generation" }] });
 		expect((requests[0]?.body.tools as object[] | undefined)?.[0]).not.toHaveProperty("model");
 		expect(result.details?.model).toBe("gpt-image-2-codex");
-		expect(result.content[1]).toMatchObject({ type: "image", data: WEBP_DATA });
+		expect(fs.readFileSync(result.details.imagePaths[0]!).toString("base64")).toBe(WEBP_DATA);
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 		expect(text).toContain("Model: gpt-image-2-codex (catalog entry openai-codex/gpt-image-2)");
 		expect(text).toContain("(1774x887, quality low)");
@@ -401,10 +536,8 @@ describe("image requests by catalog model", () => {
 			tools: [{ size }],
 		});
 		if (!("image_size" in param)) return;
-		const image = result.content[1];
-		if (image?.type !== "image") throw new Error("Expected an image");
+		expect(result.content).toEqual([expect.objectContaining({ type: "text" })]);
 		const dimensions = { width: 1024, height: 1536 };
-		expect(await new Bun.Image(Buffer.from(image.data, "base64")).metadata()).toMatchObject(dimensions);
 		expect(await new Bun.Image(fs.readFileSync(result.details!.imagePaths![0]!)).metadata()).toMatchObject(
 			dimensions,
 		);

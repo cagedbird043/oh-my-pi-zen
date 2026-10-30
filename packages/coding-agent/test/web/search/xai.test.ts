@@ -375,7 +375,7 @@ describe("XAI_BASE_URL credential routing agrees across chat, images, and search
 		const chat = resolveOpenAIRequestSetup(xaiModel, { apiKey: bearer, messages: [] }).baseUrl;
 		const images = capture({ data: [{ b64_json: "aGVsbG8=", media_type: "image/png" }] });
 		await generateOpenAIImage(
-			{ ...xaiModel, id: "grok-imagine-image" },
+			{ ...xaiModel, id: "grok-imagine-image", api: "openai-images" },
 			{ prompt: "a cat" },
 			{ apiKey: bearer, fetch: images.fetch },
 		);

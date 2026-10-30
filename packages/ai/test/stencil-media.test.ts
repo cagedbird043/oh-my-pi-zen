@@ -82,12 +82,30 @@ describe("fal models over Stencil Cloud", () => {
 		await generateImage(model, { prompt: "x" }, options);
 		await generateImage(model, { prompt: "x", aspectRatio: "16:9" }, options);
 		await generateImage(model, { prompt: "x", imageSize: "1536x1024" }, options);
-		const base = { model: model.id, prompt: "x", n: 1, response_format: "b64_json" };
+		const base = { model: model.id, prompt: "x", response_format: "b64_json" };
 		expect(cloud.seen.map(request => request.body)).toEqual([
 			base,
 			{ ...base, aspect_ratio: "16:9" },
 			{ ...base, size: "1536x1024" },
 		]);
+	});
+
+	it("reports an unsettled job even when an earlier batch request failed normally", async () => {
+		let requests = 0;
+		const model = falModel("openai-images", "fal/flux-2", "https://cloud.example");
+		const batch = generateImage(
+			model,
+			{ prompt: "x", count: 2 },
+			{
+				...options,
+				fetch: async () =>
+					++requests === 1
+						? Response.json({ error: { message: "bad request" } }, { status: 400 })
+						: Response.json({ error: { type: "job_running", jobId: "job_2" } }, { status: 504 }),
+			},
+		);
+		await expect(batch).rejects.toMatchObject({ code: "job_running", jobId: "job_2" });
+		expect(requests).toBe(2);
 	});
 
 	it("names a job that outlived its request, and sends the request once", async () => {

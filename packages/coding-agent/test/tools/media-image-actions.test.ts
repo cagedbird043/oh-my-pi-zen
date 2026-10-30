@@ -1293,14 +1293,85 @@ describe("media.image schema edge cases", () => {
 });
 
 describe("media.image role-based providers", () => {
-	function imageJsonResponse(count = 1): Response {
-		return new Response(
-			JSON.stringify({
-				data: Array.from({ length: count }, () => ({ b64_json: PNG_BASE64, media_type: "image/png" })),
-			}),
-			{ status: 200, headers: { "content-type": "application/json" } },
-		);
+	function imageJsonResponse(): Response {
+		return Response.json({ data: [{ b64_json: PNG_BASE64, media_type: "image/png" }] });
 	}
+
+	it.each([
+		["square", "1:1", 1024, 1024],
+		["landscape", "3:2", 1536, 1024],
+		["portrait", "2:3", 1024, 1536],
+		["32x18", "16:9", 32, 18],
+	] as const)("preserves %s geometry on xAI", async (size, ratio, width, height) => {
+		const model = catalogModel("xai", "grok-imagine-image", "openai-images");
+		const ctx = roleContext(imageRole(model.provider, model.id), [model], async (_input, init) => {
+			expect(JSON.parse(String(init?.body)).aspect_ratio).toBe(ratio);
+			return imageJsonResponse();
+		});
+		const result = await runImage(
+			"gen",
+			{ prompt: "gem", size, outputPath: path.join(dir.path(), "gem.png") },
+			ROLE_ONLY,
+			ctx,
+		);
+		expect(result.details.files[0]).toMatchObject({ width, height });
+	});
+
+	it("edits a local reference as transparent PNG and reports the failed primary without inline bytes", async () => {
+		const reference = path.join(dir.path(), "reference.png");
+		await Bun.write(reference, PNG_BYTES);
+		const first = catalogModel("openrouter", "other", "openrouter-images");
+		const relay = catalogModel("relay", "gpt-image-2", "openai-images");
+		const settings = Settings.isolated({
+			modelRoles: { image: "openrouter/other" },
+			"retry.fallbackChains": { image: ["relay/gpt-image-2"] },
+		});
+		const ctx = roleContext(settings, [first, relay], async (input, init) => {
+			expect(String(input)).toBe("https://relay.example/v1/images/edits");
+			expect(JSON.parse(String(init?.body))).toMatchObject({
+				images: [{ image_url: `data:image/png;base64,${PNG_BASE64}` }],
+				background: "transparent",
+				output_format: "png",
+				quality: "low",
+			});
+			return imageJsonResponse();
+		});
+		const result = await runImage(
+			"edit",
+			{
+				images: [reference],
+				prompt: "recolor the gem",
+				background: "transparent",
+				quality: "low",
+				outputPath: path.join(dir.path(), "edited.png"),
+			},
+			ROLE_ONLY,
+			ctx,
+		);
+		expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("openrouter/other failed:") }]);
+		expect(result.details.failures).toEqual([
+			{ model: "openrouter/other", reason: expect.stringContaining("transparent") },
+		]);
+		expect(result.details.files[0]).toMatchObject({ contentType: "image/png", width: 4, height: 4 });
+	});
+
+	it("rejects invalid role options and non-file references before contacting the provider", async () => {
+		const model = catalogModel("relay", "gpt-image-2", "openai-images");
+		let calls = 0;
+		const ctx = roleContext(imageRole(model.provider, model.id), [model], async () => {
+			calls++;
+			return imageJsonResponse();
+		});
+		for (const params of [
+			{ count: 5 },
+			{ quality: "draft" },
+			{ background: "clear" },
+			{ background: "transparent", outputFormat: "jpeg" },
+		])
+			await expect(runImage("gen", { prompt: "gem", ...params }, ROLE_ONLY, ctx)).rejects.toThrow();
+		await expect(runImage("edit", { images: dir.path(), prompt: "recolor" }, ROLE_ONLY, ctx)).rejects.toThrow();
+		expect(calls).toBe(0);
+	});
 
 	it("saves role-based gen output to outputPath and reports resampling", async () => {
 		const model = catalogModel("deepinfra", "first-image", "openai-images");
@@ -1326,7 +1397,8 @@ describe("media.image role-based providers", () => {
 		);
 		expect(requests).toHaveLength(1);
 		expect(requests[0]?.url).toBe("https://deepinfra.example/v1/images/generations");
-		expect(requests[0]?.body).toMatchObject({ size: "8x4", n: 1, prompt: "a lighthouse." });
+		expect(requests[0]?.body).toMatchObject({ size: "8x4", prompt: "a lighthouse." });
+		expect(requests[0]?.body).not.toHaveProperty("n");
 		expect(result.details.files[0]).toMatchObject({
 			path: out,
 			contentType: "image/png",
@@ -1386,12 +1458,29 @@ describe("media.image role-based providers", () => {
 		expect(result.details.files).toHaveLength(1);
 	});
 
-	it("numbers multiple role-based outputs in an outputPath directory", async () => {
-		const model = catalogModel("deepinfra", "first-image", "openai-images");
-		const fetchImpl: FetchImpl = async () => imageJsonResponse(2);
-		const ctx = roleContext(imageRole("deepinfra", "first-image"), [model], fetchImpl);
+	it("runs separate parallel single-image calls and numbers outputs in an outputPath directory", async () => {
+		const model = catalogModel("relay", "gpt-image-2", "openai-images");
+		const bodies: Record<string, unknown>[] = [];
+		const { promise: barrier, resolve: release } = Promise.withResolvers<void>();
+		const ctx = roleContext(imageRole(model.provider, model.id), [model], async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)));
+			if (bodies.length === 2) release();
+			await barrier;
+			return imageJsonResponse();
+		});
 		const outDir = `${path.join(dir.path(), "frames")}/`;
-		const result = await runImage("gen", { prompt: "two frames", count: 2, outputPath: outDir }, ROLE_ONLY, ctx);
+		const result = await runImage(
+			"gen",
+			{ prompt: "two frames", background: "transparent", count: 2, outputPath: outDir },
+			ROLE_ONLY,
+			ctx,
+		);
+		expect(bodies).toHaveLength(2);
+		for (const body of bodies) {
+			expect(body).not.toHaveProperty("n");
+			expect(body).toMatchObject({ background: "transparent", quality: "high", output_format: "png" });
+		}
+		expect(new Set(result.details.files.map(file => file.path)).size).toBe(2);
 		expect(result.details.files).toHaveLength(2);
 		for (const file of result.details.files) {
 			expect(path.dirname(file.path)).toBe(path.join(dir.path(), "frames"));

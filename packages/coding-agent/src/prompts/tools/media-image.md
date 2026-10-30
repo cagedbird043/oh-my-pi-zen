@@ -1,6 +1,6 @@
 # media.image
 
-Create, edit, and transform images into files. Async; prints a concise summary unless `silent: true`, and shows generated raster images inline. Shown for JavaScript; Python uses snake_case keywords (`outputPath` → `output_path`{% if hosted_image %}, `removeBg` → `remove_bg`{% endif %}).
+Create, edit, and transform images into files. Async; prints a concise summary unless `silent: true`.{% if hosted_image %} Hosted fal runs show raster images inline.{% endif %} Shown for JavaScript; Python uses snake_case keywords (`outputPath` → `output_path`{% if hosted_image %}, `removeBg` → `remove_bg`{% endif %}).
 
 Every method returns `{ files: [{ path, size, contentType?, field?, width?, height? }], model, provider?, jobId?, text?, adjustments? }`.
 - File inputs (`image`, `images`, `mask`, `references`) accept a local path, `PathLike` (Py), `{ path }` (e.g. `res.files[0]`), `https://` URL, or data URI.
@@ -16,6 +16,9 @@ Every method returns `{ files: [{ path, size, contentType?, field?, width?, heig
 - `media.image.edit(images, prompt?, options?)`: edit or remix one or more images (`images` may be one input or an array).
   - Multiple references: refer to them in `prompt` as `Image 1`, `Image 2`, etc.
   - Options: same as `gen`, plus `strength` (`0..1`), `references` (secondary style/character refs){% if hosted_image %}, `mask` (routes to inpaint){% endif %}.
+{% if role_image %}
+- Role-based `gen` and `edit`: `count` 1–4, `size` also accepts `"square"`, `"landscape"`, `"portrait"`; `quality` `"low"`, `"medium"`, `"high"` (default); `background` `"auto"` (default), `"opaque"`, `"transparent"` (cutouts, icons, sprites; use PNG). Edits require a prompt. Inspect saved files by path; no inline image.
+{% endif %}
 {% if image_model_required %}
 - `model` is required on `gen` and `edit` (no default image role is configured).
 {% elif hosted_image %}

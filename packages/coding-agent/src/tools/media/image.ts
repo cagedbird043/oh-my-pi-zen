@@ -8,7 +8,6 @@ import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { isRecord, parseImageMetadata, readImageMetadata } from "@oh-my-pi/pi-utils";
 import { MediaClient } from "../../stencil/media-client";
-import { inlineImages } from "../media-files";
 import { assemblePrompt, generateImageMedia, type ImageInput, type ImageParams } from "../media-image";
 import { resolveReadPath } from "../path-utils";
 import { throwIfAborted, ToolError } from "../tool-errors";
@@ -109,6 +108,8 @@ interface ImageRequest {
 	aspectRatio?: string;
 	resolution?: string;
 	size?: string;
+	background?: string;
+	quality?: string;
 	count?: number;
 	outputFormat?: string;
 	seed?: number;
@@ -167,6 +168,8 @@ interface MaterializedRequest {
 
 const KNOWN_OPTION_KEYS = new Set([
 	"action",
+	"background",
+	"quality",
 	"prompt",
 	"subject",
 	"instruction",
@@ -725,6 +728,8 @@ function readRequest(action: MediaImageAction, params: RawParams): ImageRequest 
 		aspectRatio,
 		resolution,
 		size,
+		background: stringOption(raw.background, "background"),
+		quality: stringOption(raw.quality, "quality"),
 		count,
 		outputFormat,
 		seed,
@@ -2067,6 +2072,8 @@ function buildHostedInput(
 	const shapeActions =
 		action === "gen" || action === "edit" || action === "inpaint" || action === "erase" || action === "outpaint";
 	const leftovers: Array<[string, unknown, string]> = [
+		["background", request.background, "background"],
+		["quality", request.quality, "quality"],
 		["negativePrompt", request.negativePrompt, "negativePrompt"],
 		["seed", request.seed, "seed"],
 		["guidanceScale", request.guidanceScale, "guidanceScale"],
@@ -2187,11 +2194,31 @@ async function runRoleBasedImage(
 		}
 	}
 
+	const { background, quality } = request;
+	if (background !== undefined && background !== "transparent" && background !== "opaque" && background !== "auto")
+		throw new ToolError("background must be transparent, opaque, or auto.");
+	if (quality !== undefined && quality !== "low" && quality !== "medium" && quality !== "high")
+		throw new ToolError("quality must be low, medium, or high.");
 	let imageSize: string | undefined;
 	if (request.size !== undefined) {
-		const dims = parseWxH(request.size);
-		if (dims) imageSize = `${dims.width}x${dims.height}`;
-		else adjustments.push(`ignored size: ${request.size} is not supported by role-based image models`);
+		const size =
+			request.size === "square"
+				? "1024x1024"
+				: request.size === "landscape"
+					? "1536x1024"
+					: request.size === "portrait"
+						? "1024x1536"
+						: request.size;
+		const dims = parseWxH(size);
+		if (dims) {
+			imageSize = `${dims.width}x${dims.height}`;
+			if (!aspectRatio) {
+				let divisor = dims.width;
+				let remainder = dims.height;
+				while (remainder > 0) [divisor, remainder] = [remainder, divisor % remainder];
+				aspectRatio = `${dims.width / divisor}:${dims.height / divisor}`;
+			}
+		} else adjustments.push(`ignored size: ${request.size} is not supported by role-based image models`);
 	}
 
 	const roleImages: ImageInput[] = [];
@@ -2202,6 +2229,8 @@ async function runRoleBasedImage(
 
 	const params: ImageParams = {
 		subject: request.prompt ?? "",
+		background,
+		quality,
 		action: request.legacyAction,
 		scene: request.scene,
 		composition: request.composition,
@@ -2221,25 +2250,6 @@ async function runRoleBasedImage(
 
 	const outcome = await generateImageMedia(params, ctx, signal);
 	const details = outcome.details;
-	const files: MediaFile[] = [];
-	for (const [index, filePath] of details.imagePaths.entries()) {
-		let size = 0;
-		try {
-			size = (await fs.stat(filePath)).size;
-		} catch {
-			// The file is already reported by path; a vanished temp file still surfaces in imagePaths.
-		}
-		const meta = await readImageMetadata(filePath).catch(() => null);
-		files.push({
-			path: filePath,
-			size,
-			...(meta?.mimeType !== undefined && { contentType: meta.mimeType }),
-			field: `images[${index}]`,
-			...(meta?.width !== undefined && { width: meta.width }),
-			...(meta?.height !== undefined && { height: meta.height }),
-		});
-	}
-
 	const combined: string[] = [];
 	const seen = new Set<string>();
 	for (const message of [...adjustments, ...(details.adjustments ?? [])]) {
@@ -2253,7 +2263,8 @@ async function runRoleBasedImage(
 	if (adjustmentsLine && !text.includes("Adjusted:")) text = `${text}\n${adjustmentsLine}`;
 
 	const resultDetails: MediaActionDetails = {
-		files,
+		files: details.files,
+		...(details.failures.length > 0 && { failures: details.failures }),
 		model: details.model,
 		provider: details.provider,
 		...(details.responseText !== undefined && { text: details.responseText }),
@@ -2261,7 +2272,7 @@ async function runRoleBasedImage(
 		...(details.usage !== undefined && { usage: details.usage }),
 	};
 	return {
-		content: [{ type: "text", text }, ...(await inlineImages(files))],
+		content: [{ type: "text", text }],
 		details: resultDetails,
 	};
 }

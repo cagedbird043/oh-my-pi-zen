@@ -111,6 +111,12 @@ it("ignores stray command records on non-bash cards", () => {
 	expect(html).not.toContain("data:image/png;base64");
 });
 
+it("shows the prompt and generation controls in saved Zen image calls", () => {
+	const args = { prompt: "alpine lake", size: "landscape", background: "transparent", quality: "high", count: 2 };
+	const html = render("generate_image", { args, result: result(art.inner) });
+	for (const option of ["alpine lake", "landscape", "transparent", "high", "×2"]) expect(html).toContain(option);
+});
+
 it("renders image records, a saved generate_image one included, and a propose record's plan path", () => {
 	for (const tool of [art.tool, "generate_image"]) {
 		const artHtml = render(tool, { args: art.args, result: result(art.inner) });
