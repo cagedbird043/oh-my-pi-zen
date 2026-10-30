@@ -108,7 +108,37 @@ test("legacy extension parse cache drops obsolete CommonJS export-analysis colum
 			"jsx_import_sources",
 			"commonjs_syntax",
 		]);
-		expect(migrated.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(4);
+		expect(migrated.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(5);
+	} finally {
+		migrated.close();
+	}
+});
+
+test("invalidates cached analyses that included erased type-only dependencies", async () => {
+	const { cacheRoot, cachePath } = await cacheFixture();
+	const source = 'import type { Missing } from "@omp-startup-missing/types";\n';
+	const staleKey = `4:.ts:${Bun.hash(source).toString(16)}`;
+	const seed = seedCache(cachePath, CURRENT_COLUMNS, 4);
+	seed.run("INSERT INTO extension_parse_cache VALUES (?, 'module', ?, '[]', 0)", [
+		staleKey,
+		JSON.stringify([
+			{
+				kind: "import",
+				specifier: "@omp-startup-missing/types",
+				start: source.indexOf('"'),
+				end: source.lastIndexOf('"') + 1,
+			},
+		]),
+	]);
+	seed.close();
+
+	expect(await runProbe(cacheRoot, probePath, ["--type-only"])).toBe(source);
+	expect(await runProbe(cacheRoot, probePath, ["--type-only", "--expect-cache-hit"])).toBe(source);
+	const migrated = new Database(cachePath);
+	try {
+		expect(
+			migrated.query("SELECT cache_key FROM extension_parse_cache WHERE cache_key = ?").get(staleKey),
+		).toBeNull();
 	} finally {
 		migrated.close();
 	}
@@ -117,7 +147,7 @@ test("legacy extension parse cache drops obsolete CommonJS export-analysis colum
 test("oversized-cache eviction keeps the parse cache usable when a concurrent process holds the WAL (#9549)", async () => {
 	const { cacheRoot, cachePath } = await cacheFixture();
 	// Seed a main db file over the 8 MiB eviction cap.
-	const seed = seedCache(cachePath, CURRENT_COLUMNS, 4);
+	const seed = seedCache(cachePath, CURRENT_COLUMNS, 5);
 	seed.run("INSERT INTO extension_parse_cache VALUES ('big', 'module', ?, '[]', 0)", ["x".repeat(9 * 1024 * 1024)]);
 	seed.close();
 	// A concurrent omp holds the cache open in WAL mode with uncheckpointed frames in its `-wal`.
