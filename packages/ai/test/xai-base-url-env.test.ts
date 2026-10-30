@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { generateOpenAIImage } from "../src/images/openai-images";
 import { resolveOpenAIRequestSetup } from "../src/providers/openai-shared";
 import { withEnv } from "./helpers";
+import { testModel } from "./helpers/uai7";
 import { captureFetch } from "./helpers/uai9";
 
 const official = "https://api.x.ai/v1";
@@ -34,7 +34,7 @@ test.each([
 		const { fetch, requests } = captureFetch(() =>
 			Response.json({ data: [{ b64_json: "aGVsbG8=", media_type: "image/png" }] }),
 		);
-		const model = { provider: "xai", id: "grok-imagine-image", baseUrl } as Model;
+		const model = testModel({ provider: "xai", id: "grok-imagine-image", api: "openai-images", baseUrl });
 		await generateOpenAIImage(model, { prompt: "a cat" }, { apiKey: "xai-test", fetch });
 		expect(requests.map(request => request.url)).toEqual([`${expected}/images/generations`]);
 	});
