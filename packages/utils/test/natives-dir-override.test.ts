@@ -57,7 +57,8 @@ describe("native directory override", () => {
 			OMP_PROFILE: "isolated",
 		});
 		__resetDirsFromEnvForTests();
-		const xdgPlatform = process.platform === "linux" || process.platform === "darwin";
+		const xdgPlatform =
+			process.platform === "linux" || process.platform === "android" || process.platform === "darwin";
 		const root = xdgPlatform ? path.join(cache, "omp") : path.join(home, ".alternate");
 		const defaultNatives = path.join(root, "profiles", "isolated", "natives");
 		const agent = getAgentDir();
