@@ -52,7 +52,6 @@ anyhow.workspace = true
 async-trait.workspace = true
 bytemuck.workspace = true
 image.workspace = true
-stencil-clipboard.workspace = true
 stencil-image.workspace = true
 grep-matcher.workspace = true
 # Already in the graph via omp-builtins; git-ignore rules for the shell's file change reports.
@@ -87,6 +86,9 @@ zstd.workspace = true
 [target.'cfg(target_family = "wasm")'.dependencies]
 # Pure-Rust zstd decoder: zstd-sys's C archive is not linkable on wasm here.
 ruzstd = "0.9"
+
+[target.'cfg(not(any(target_family = "wasm", target_os = "android")))'.dependencies]
+stencil-clipboard.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "=0.13.13", default-features = false, features = ["remote_desktop", "screencast", "tokio"] }

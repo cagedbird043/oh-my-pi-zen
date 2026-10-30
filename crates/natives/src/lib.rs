@@ -39,6 +39,7 @@ mod bundled_libc;
 #[cfg(not(target_family = "wasm"))]
 pub mod chromium;
 #[cfg(not(target_family = "wasm"))]
+#[cfg_attr(target_os = "android", path = "clipboard_android.rs")]
 pub mod clipboard;
 #[cfg(not(target_family = "wasm"))]
 pub mod console_input;
