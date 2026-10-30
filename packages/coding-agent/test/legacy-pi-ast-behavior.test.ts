@@ -36,6 +36,25 @@ afterAll(async () => {
  */
 const rewriteCases: Array<[name: string, template: string[]]> = [
 	[
+		"erased type declarations are not resolved but value declarations with inline types are",
+		[
+			'import type DefaultType from "tracked-dep";',
+			'import type { NamedType } from "tracked-dep";',
+			'import type * as Types from "tracked-dep";',
+			'export type { Missing } from "tracked-dep";',
+			'export type * from "tracked-dep";',
+			'export type * as Namespace from "tracked-dep";',
+			'import type Required = require("tracked-dep");',
+			"import { type TypeOnly } from <I>;",
+			"import { type MixedType, value } from <I>;",
+			"import {} from <I>;",
+			"import <I>;",
+			"export { type TypeOnly } from <I>;",
+			"export { type MixedType, value } from <I>;",
+			"export {} from <I>;",
+		],
+	],
+	[
 		"import, re-export, dynamic import, and TS import-equals sources",
 		[
 			"import value from <I>;",
