@@ -18,6 +18,7 @@ import {
 	archiveSession,
 	archiveSessions,
 } from "./archive";
+import { archiveGrep as archiveGrepContext } from "./grep";
 import { archiveTranscript } from "./transcript";
 // @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import archiveJavascript from "./prelude.js" with { type: "text" };
@@ -94,6 +95,17 @@ const paramsSchema = type({ action: "'projects'", "limit?": limit, ...windowed }
 		}),
 		"turns?": type("number.integer").or(type(["number.integer", "number.integer"])),
 		...windowed,
+	})
+	.or({
+		action: "'grepContext'",
+		query: "string > 0",
+		"project?": project,
+		"limit?": limit,
+		"context?": "0 <= number.integer <= 10",
+		"regex?": "boolean",
+		"caseSensitive?": "boolean",
+		...windowed,
+		"includeSubagents?": "boolean",
 	});
 
 type ArchiveParams = typeof paramsSchema.infer;
@@ -176,8 +188,10 @@ async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSig
 			signal,
 		});
 	// Omitted `project` means the session's own working directory, `"*"` every project, anything else a path.
+	const project =
+		params.project === "*" ? undefined : params.project === undefined ? cwd : resolveToCwd(params.project, cwd);
 	const scope = (): ActivityScope => ({
-		cwd: params.project === "*" ? undefined : params.project === undefined ? cwd : resolveToCwd(params.project, cwd),
+		cwd: project,
 		window: resolveWindow(params),
 		limit: count,
 		subagents: "subagents" in params && params.subagents === true,
@@ -196,6 +210,8 @@ async function archiveView(params: ArchiveParams, cwd: string, signal?: AbortSig
 			const options = { sources, tools: toolList(params.tool) };
 			return archiveGrep(params.pattern, regexFlags(params.flags), options, scope(), signal);
 		}
+		case "grepContext":
+			return archiveGrepContext(params.query, project, params);
 	}
 	const filter = { tools: toolList(params.tool), args: params.match, result: params.result, error: params.error };
 	if (params.action === "calls") return archiveCalls(filter, regexFlags(params.flags), scope(), signal);
@@ -210,7 +226,10 @@ function describeArchiveCall(parameters: unknown): string | undefined {
 	if ("id" in parsed) arg = parsed.id;
 	else if (parsed.action === "grep") arg = JSON.stringify(parsed.pattern);
 	else if (parsed.action === "stats") arg = parsed.by ?? "tool";
-	else if ((parsed.action === "search" || parsed.action === "prompts") && parsed.query) {
+	else if (
+		(parsed.action === "search" || parsed.action === "prompts" || parsed.action === "grepContext") &&
+		parsed.query
+	) {
 		arg = JSON.stringify(parsed.query);
 	} else if ("project" in parsed && parsed.project) arg = shortenPath(parsed.project);
 	return `archive.${parsed.action}(${arg})`;
