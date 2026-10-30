@@ -33,6 +33,7 @@ import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionSta
 const SUPPORTED_PLATFORMS = [
 	"linux-x64",
 	"linux-arm64",
+	"android-arm64",
 	"darwin-x64",
 	"darwin-arm64",
 	"win32-x64",
@@ -231,7 +232,7 @@ export function prepareNativeVersionDir(versionedDir) {
 }
 
 /**
- * Processes holding a file under `dir` mapped (Linux) or open (macOS), and
+ * Processes holding a file under `dir` mapped (Linux/Android) or open (macOS), and
  * whether the probe could inspect every process. Windows refuses to unlink a
  * loaded DLL, so nothing there needs a probe.
  *
@@ -251,7 +252,9 @@ export function nativeCacheHolders(dir) {
 			result.stderr.length === 0 && (result.exitCode === 0 || (result.exitCode === 1 && holders.length === 0));
 		return { holders, complete };
 	}
-	if (process.platform === "linux") {
+	const android = process.platform === "android";
+	let complete = true;
+	if (process.platform === "linux" || android) {
 		// dlopen closes its descriptor, but the file remains in the process's
 		// memory map until it exits. /proc escapes newline in mapped paths.
 		const prefix = `${fs.realpathSync(dir)}/`.replaceAll("\n", "\\012");
@@ -261,18 +264,17 @@ export function nativeCacheHolders(dir) {
 			try {
 				if (fs.readFileSync(`${procDir}/maps`, "utf8").includes(prefix)) holders.push(Number(pid));
 			} catch (err) {
-				// Exited, or unreadable: another user's process, PID 1 and system
-				// daemons, and same-uid processes holding capabilities we lack
-				// (`systemd --user`) all refuse an unprivileged reader. Counting
-				// those as holders would disable cleanup on every host, so a cache
-				// is reclaimed under sessions this process cannot inspect.
-				if (err.code === "ENOENT" || err.code === "ESRCH" || err.code === "EACCES" || err.code === "EPERM")
+				if (err.code === "ENOENT" || err.code === "ESRCH") continue;
+				if (err.code === "EACCES" || err.code === "EPERM") {
+					// On Android a restricted process scan cannot authorize removing a mapped addon.
+					if (android) complete = false;
 					continue;
+				}
 				throw err;
 			}
 		}
 	}
-	return { holders, complete: true };
+	return { holders, complete };
 }
 
 // Check the kernel rather than a loader-written lease: already running releases
