@@ -2811,9 +2811,9 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::*;
-	use crate::types::CommitAuthor;
 	#[cfg(unix)]
 	use crate::types::CommitHookSession;
+	use crate::types::{CommitAuthor, DiffOptions};
 
 	fn git(dir: &Path, args: &[&str]) -> String {
 		let output = Command::new("git")
@@ -2965,6 +2965,34 @@ mod tests {
 				if *expected == base && actual.as_deref() == Some(moved.as_str())));
 			assert_eq!(git(temp.path(), &["rev-parse", "HEAD"]), moved);
 		}
+	}
+
+	#[test]
+	fn commit_expected_head_distinguishes_missing_ref_from_write_failure() {
+		let (temp, repo) = fixture();
+		let base = git(temp.path(), &["rev-parse", "HEAD"]);
+		let hook = temp.path().join(".git/hooks/commit-msg");
+		fs::create_dir_all(hook.parent().unwrap()).unwrap();
+		let options = CommitOptions {
+			allow_empty: true,
+			expected_head: Some(base.clone()),
+			..Default::default()
+		};
+
+		// The hook runs after validating expected_head, but before updating HEAD.
+		write_hook(&hook, ": > .git/refs/heads/main.lock", true);
+		let err = repo.commit_create("locked branch", &options).unwrap_err();
+		assert!(matches!(&err, Error::Backend { context: "git commit", .. }), "{err:?}");
+		assert_eq!(repo.head_sha().unwrap().as_deref(), Some(base.as_str()));
+
+		fs::remove_file(temp.path().join(".git/refs/heads/main.lock")).unwrap();
+		write_hook(&hook, "git update-ref -d refs/heads/main", true);
+		let err = repo.commit_create("deleted branch", &options).unwrap_err();
+		assert!(
+			matches!(&err, Error::HeadMoved { expected, actual: None } if expected == &base),
+			"{err:?}",
+		);
+		assert_eq!(repo.head_sha().unwrap(), None);
 	}
 
 	#[cfg(unix)]
@@ -4707,5 +4735,56 @@ mod tests {
 				 prefix neighbors"
 			);
 		}
+	}
+
+	/// A source whose objects already borrow from a pool (`--reference` /
+	/// `--shared`) gets that pool written twice into the detached copy: once
+	/// directly and once through the source's own alternates. Git accepts the
+	/// duplicate; the copy must open and diff instead of reporting a cycle.
+	#[test]
+	fn detached_copy_of_shared_clone_reads_borrowed_objects() {
+		let (pool_source, _) = fixture();
+		let temp = tempfile::tempdir().unwrap();
+		let pool = temp.path().join("pool.git");
+		let source = temp.path().join("source");
+		git(temp.path(), &[
+			"clone",
+			"-q",
+			"--bare",
+			pool_source.path().to_str().unwrap(),
+			pool.to_str().unwrap(),
+		]);
+		git(temp.path(), &[
+			"clone",
+			"-q",
+			"--shared",
+			pool.to_str().unwrap(),
+			source.to_str().unwrap(),
+		]);
+		git(&source, &["config", "user.name", "Test"]);
+		git(&source, &["config", "user.email", "test@example.com"]);
+		let repo = GitRepo::require(&source).unwrap();
+		let linked = temp.path().join("linked");
+		repo
+			.worktree_add(&linked, "main", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Off,
+				keep_changes: false,
+			})
+			.unwrap();
+		let common = fs::canonicalize(repo.info().common_dir.clone()).unwrap();
+		assert_eq!(detach_git_dir(&linked, &common).unwrap(), DetachGitDirResult::Detached);
+		let alternates = fs::read_to_string(linked.join(".git/objects/info/alternates")).unwrap();
+		assert_eq!(
+			alternates.lines().count(),
+			2,
+			"source objects plus the chained pool: {alternates}"
+		);
+
+		fs::write(linked.join("a"), "changed\n").unwrap();
+		let detached = GitRepo::require(&linked).unwrap();
+		let diff = detached.diff_text(&DiffOptions::default()).unwrap();
+		assert!(diff.contains("-one\n+changed\n"), "{diff}");
+		assert_eq!(detached.head_sha().unwrap(), Some(git(&source, &["rev-parse", "HEAD"])));
 	}
 }
