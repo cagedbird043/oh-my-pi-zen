@@ -21,13 +21,15 @@ export interface EvalToolDescriptionOptions {
 	eagerDelegation?: boolean;
 	/** Point blocked callers at the `wait` tool; false when the session lacks it (subagents). Default: true. */
 	waitTool?: boolean;
-	/** Enabled preludes; each becomes an `help://eval/<name>` doc topic, inlined when it asks to be. */
+	/** Enabled preludes; each becomes a `help://eval/<name>` topic, inlined when it asks to be. */
 	preludes?: readonly Pick<
 		EvalPreludeDefinition,
 		"name" | "documentation" | "summary" | "inlineDocumentation" | "firstCallDocumentation"
 	>[];
 	/** The session can send first-call guides; without it such a prelude is listed as read-first. */
 	firstCallGuides?: boolean;
+	/** Link prelude docs in catalog mode when the session can read them. */
+	catalogPreludes?: boolean;
 	/** Inline every doc topic instead of linking `help://eval/<topic>` (the session cannot `read`). */
 	inlineTopics?: boolean;
 	/** Whether missing runtimes and environments may be provisioned automatically. */
