@@ -61,7 +61,7 @@ import {
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import { getPerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
-import { cfgToolsMaxTimeout } from "./settings";
+import { cfgToolsCommandDocs, cfgToolsMaxTimeout } from "./settings";
 
 /** Language tokens the eval tool accepts, in stable display order. */
 type EvalLanguageToken = "py" | "js";
@@ -132,7 +132,7 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 	const firstCallPreludes: { name: string; summary: string }[] = [];
 	const inlinePreludes: { name: string; documentation: string }[] = [];
 	for (const prelude of options.preludes ?? []) {
-		if (prelude.inlineDocumentation && !options.inlineTopics) {
+		if (prelude.inlineDocumentation && !options.inlineTopics && !options.catalogPreludes) {
 			const documentation = prelude.documentation.trim();
 			if (documentation) inlinePreludes.push({ name: prelude.name, documentation });
 			continue;
@@ -286,6 +286,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			eagerDelegation: sessionDelegationBias(session) === "eager",
 			waitTool: hasWaitTool(session),
 			preludes: session.getAdvertisedEvalPreludes?.() ?? getEnabledEvalPreludes(session.getEvalPreludes?.() ?? []),
+			catalogPreludes: cfgToolsCommandDocs.get(session.settings) === "catalog",
 			inlineTopics: !docTopicsReadable(session),
 			firstCallGuides: session.noteEvalPreludeCall !== undefined,
 			autoProvision: cfgEvalAutoProvision.get(session.settings),
