@@ -196,6 +196,12 @@ function computerTurn(index: number, screenshot: string, shown: ImageContent[] =
 	];
 }
 
+function screenshotTurn(index: number): Message[] {
+	return computerTurn(index, `image-${index}`).map(message =>
+		message.role === "toolResult" ? { ...message, providerMetadata: undefined } : message,
+	);
+}
+
 /** Factory's hosted routes take a JWT naming the org. */
 const FACTORY_API_KEY = `${[{ alg: "none" }, { external_org_id: "org-1" }]
 	.map(part => Buffer.from(JSON.stringify(part)).toString("base64url"))
@@ -261,26 +267,63 @@ describe("provider context image budgets", () => {
 	});
 
 	it.each([
+		["custom Anthropic", { ...toModelSpec(ANTHROPIC_MODEL), provider: "custom-anthropic" }],
+		["custom Responses", { ...toModelSpec(OPENAI_RESPONSES_MODEL), provider: "custom-responses" }],
+		[
+			"a Google AI Ultra proxy",
+			{ ...toModelSpec(GOOGLE_AI_ULTRA_MODEL), baseUrl: "https://ultra-proxy.example/v1beta" },
+		],
+		["Google AI Ultra on another wire", { ...toModelSpec(GOOGLE_AI_ULTRA_MODEL), api: "google-generative-ai" }],
+		[
+			"a rerouted DeepSeek deployment",
+			{ ...toModelSpec(DEEPSEEK_MODEL), baseUrl: "https://deepseek-proxy.example/v1" },
+		],
+		[
+			"a rerouted MiniMax deployment",
+			{ ...toModelSpec(MINIMAX_M4_MODEL), baseUrl: "https://minimax-proxy.example/anthropic" },
+		],
+	] as const)("preserves history past five images on %s without a declared cap", (_label, spec) => {
+		const model = buildModel(spec);
+		const context = ctx([]);
+		let previous = context.messages.slice();
+		for (let i = 0; i < 7; i++) {
+			context.messages.push(...screenshotTurn(i));
+			const sent = clampProviderContextImages(context, model);
+			expect(imageData(sent)).toEqual(seq(i + 1, index => `image-${index}`));
+			expect(sent.messages.slice(0, previous.length)).toEqual(previous);
+			previous = sent.messages.slice();
+		}
+		const capped = clampProviderContextImages(context, buildModel({ ...spec, imageCountBudget: 2 }));
+		expect(imageData(capped)).toEqual(["image-5", "image-6"]);
+	});
+
+	it("keeps earlier Anthropic wire messages unchanged when a sixth screenshot arrives", async () => {
+		const model = buildModel<"anthropic-messages">({ ...toModelSpec(ANTHROPIC_MODEL), provider: "custom-anthropic" });
+		const context = ctx(seq(5, screenshotTurn).flat());
+		const before = JSON.parse(await anthropicRequestBody(model, clampProviderContextImages(context, model)));
+		context.messages.push(...screenshotTurn(5));
+		const after = JSON.parse(await anthropicRequestBody(model, clampProviderContextImages(context, model)));
+		expect(after.messages.slice(0, 3)).toEqual(before.messages.slice(0, 3));
+	});
+
+	it.each([
 		["the official Anthropic API", ANTHROPIC_MODEL, 600],
 		["an Anthropic proxy", ANTHROPIC_PROXY_MODEL, 90],
 		["the official Codex backend", CODEX_MODEL, 2000],
 		["a Codex proxy", rebase(CODEX_MODEL, "https://codex-proxy.example/backend-api"), 200],
 		["the official Google AI Ultra endpoint", GOOGLE_AI_ULTRA_MODEL, 200],
-		["a Google AI Ultra proxy", rebase(GOOGLE_AI_ULTRA_MODEL, "https://ultra-proxy.example/v1beta"), 5],
-		["Google AI Ultra on another wire", { ...GOOGLE_AI_ULTRA_MODEL, api: "google-generative-ai" }, 5],
 		["xAI", XAI_MODEL, 60],
 		["xAI OAuth", XAI_OAUTH_MODEL, 60],
 		["Claude on Cursor", CURSOR_CLAUDE_MODEL, 20],
 		["GPT on Cursor", CURSOR_GPT_MODEL, 60],
 		["Cursor's default route", getBundledModel("cursor", "default"), 20],
 		["the official DeepSeek API", DEEPSEEK_MODEL, 600],
-		["a DeepSeek proxy", rebase(DEEPSEEK_MODEL, "https://deepseek-proxy.example/v1"), 5],
 		["the official MiniMax API", MINIMAX_M4_MODEL, 200],
 		["MiniMax China via api.minimax.cn", rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic"), 200],
-		["a MiniMax proxy", rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic"), 5],
 		["Gemini on Devin", DEVIN_GEMINI_MODEL, 60],
 		["Gemini through a Devin gateway", DEVIN_GATEWAY_GEMINI_MODEL, 40],
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
+		["Groq", buildModel({ ...toModelSpec(OPENAI_RESPONSES_MODEL), provider: "groq" }), 5],
 	] as const)("keeps the newest images up to the count %s allows", (_label, model, budget) => {
 		const context = ctx(seq(budget + 1, i => user([image(`image-${i}`)], i)));
 		expect(imageData(clampProviderContextImages(context, model))).toEqual(seq(budget, i => `image-${i + 1}`));
@@ -892,13 +935,16 @@ describe("provider context image budgets", () => {
 	});
 
 	it("keeps antigravity-cli live conversation resumable when provider image-count clamping drops older screenshots", () => {
-		const agyModel = testModel(
-			"antigravity-acp",
-			"antigravity-cli",
-			"gemini-4-neon",
-			"https://antigravity.google",
-			1_000_000,
-		);
+		const agyModel = buildModel({
+			...SPEC_BASE,
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+			id: "gemini-4-neon",
+			name: "gemini-4-neon",
+			baseUrl: "https://antigravity.google",
+			contextWindow: 1_000_000,
+			imageCountBudget: 5,
+		});
 		const messages: Message[] = [user([text("debug ui")], 0)];
 		for (let i = 0; i < 5; i++) {
 			const id = `agy_${i}`;
