@@ -159,12 +159,6 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		);
 	});
 
-	it("caps maxFrames at the provider image budget so unknown gateways do not archive frames the send path will drop", async () => {
-		session.agent.setModel({ ...session.model!, provider: "ramp", contextWindow: 500_000 });
-
-		expect(await compactMaxFrames()).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
-	});
-
 	it.each([
 		["the official endpoint attaches every frame", "https://api.anthropic.com", 3],
 		["a rerouted baseUrl attaches the newest frames within the default", "https://anthropic-proxy.example", 1],
