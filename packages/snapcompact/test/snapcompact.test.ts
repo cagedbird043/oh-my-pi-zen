@@ -14,7 +14,6 @@ import {
 	computeFileLists,
 	createFileOps,
 	DEFAULT_FRAME_DATA_BYTES_BUDGET,
-	DEFAULT_PROVIDER_IMAGE_BUDGET,
 	DIM_OFF,
 	DIM_ON,
 	dimStopwords,
@@ -1025,16 +1024,12 @@ describe("frame data budget", () => {
 		});
 	});
 
-	it("caps images at the deployment's budget and unknown hosts at the safe floor", () => {
+	it("bounds generated archives even without a declared image limit", () => {
 		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
-		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
-		expect(providerImageBudget(undefined)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
-		expect(providerFrameBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
-		// The frame cap never exceeds the default frame count, even under a 600-image budget.
-		expect(providerFrameBudget(opus)).toBe(MAX_FRAMES_DEFAULT);
-		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
-		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
-		expect(MAX_FRAMES_DEFAULT).toBeLessThanOrEqual(providerImageBudget(haiku));
+		for (const model of [ramp, opus, undefined]) {
+			expect(providerFrameBudget(model)).toBeLessThanOrEqual(MAX_FRAMES_DEFAULT);
+		}
+		expect(providerFrameBudget(buildModel({ ...toModelSpec(ramp), imageCountBudget: 2 }))).toBe(2);
 	});
 });
 
