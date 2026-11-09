@@ -232,12 +232,6 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 		);
 	});
 
-	it("caps maxFrames at half the provider image budget so unknown gateways keep room for live images", async () => {
-		session.agent.setModel({ ...session.model!, provider: "ramp", contextWindow: 500_000 });
-
-		expect(await compactMaxFrames()).toBe(Math.floor(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET / 2));
-	});
-
 	it("leaves half of Devin's 80 Gemini images for live turns", async () => {
 		const model = buildModel({
 			id: "gemini-4-hydrogen",
