@@ -27,7 +27,7 @@ const art = {
 	tool: "generate_image",
 	mode: "execute",
 	exitCode: 0,
-	args: { subject: "alpine lake" },
+	args: { prompt: "alpine lake", size: "landscape", background: "transparent", quality: "high", count: 2 },
 	inner: { images: [image] },
 };
 const proposal = { sourceToolName: "ast_edit", label: "ast_edit: edit foo.ts" };
@@ -38,6 +38,8 @@ it("renders execute records as separate bash child cards, but prints a help reco
 	const html = render("bash", { result: result({ toolCommands: [art, resolve, help] }) });
 	for (const name of ["bash", "generate_image", "resolve"]) expect(html).toContain(`class="tv-name">${name}<`);
 	expect(html).toContain("alpine lake");
+	expect(html).toContain("landscape");
+	expect(html).toContain("×2");
 	expect(html).toContain("tv-badge--ok");
 	expect(html).toContain("propose --help");
 	expect(html).not.toContain('class="tv-name">propose<');
@@ -59,6 +61,7 @@ it("renders a generate_image record's inline image and a propose record's plan p
 	const artHtml = render(art.tool, { args: art.args, result: result(art.inner) });
 	expect(artHtml).toContain("alpine lake");
 	expect(artHtml).toContain('src="data:image/png;base64,aW1hZ2U="');
+	for (const option of ["landscape", "transparent", "high", "×2"]) expect(artHtml).toContain(option);
 
 	const plan = { planFilePath: "local://ship-it-plan.md", title: "ship it", planExists: true };
 	const planHtml = render("propose", { result: result(plan) });
