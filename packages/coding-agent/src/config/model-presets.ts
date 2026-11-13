@@ -12,7 +12,7 @@
  * in another session does not. A role or `defaultThinkingLevel` edit made while
  * on it (the model hub, `/settings`, `cfg://`) stays the session's own until
  * `/modelpreset save` writes it back. `modelPreset` in config names the preset
- * new sessions start on: the last one switched to, until `/modelpreset clear`.
+ * new sessions start on.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -333,6 +333,11 @@ function pickAutomaticDefault(session: ModelPresetSession, candidates: Model[]):
 	);
 }
 
+interface PresetDefault {
+	model: Model;
+	thinkingLevel: ConfiguredThinkingLevel | undefined;
+}
+
 /**
  * Resolve the default model and thinking selector of `preview`, the settings as the switch leaves
  * them. Without an explicit `:level` on the selector, their `defaultThinkingLevel` applies: the
@@ -340,10 +345,10 @@ function pickAutomaticDefault(session: ModelPresetSession, candidates: Model[]):
  */
 function resolvePresetDefault(
 	session: ModelPresetSession,
-	candidates: Model[],
 	settings: Settings,
-	preview: Settings,
-): { model: Model; thinkingLevel: ConfiguredThinkingLevel | undefined } | string {
+	preview = settings,
+): PresetDefault | string {
+	const candidates = roleModelCandidates(session, preview);
 	const options = { settings, roleLookup: preview };
 	const fallbackLevel = parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(preview));
 	const roleValue = preview.getModelRole("default");
@@ -367,11 +372,9 @@ function resolvePresetDefault(
 }
 
 /**
- * Switch the session to preset `name`: record it as the session's preset (dropping
- * `--model`/`--smol` role overrides and the session's own edits), make it the preset
- * new sessions start on, then switch the live model and thinking level to its default.
- * With `name` undefined (`/modelpreset clear`), the session leaves its preset for config
- * `modelRoles` alone and new sessions start on none.
+ * Switch the current session to preset `name` or back to config `modelRoles`
+ * on `/modelpreset clear`. Drop launch overrides and session edits, record the
+ * choice in the session file, and apply its default model and thinking level.
  *
  * The default is checked against the scope the switched roles yield before anything
  * changes. A live switch that still fails afterwards is reported as `failed`, never as
@@ -402,26 +405,43 @@ async function applyModelPresetLocked(
 	// Role aliases and the default resolve against the roles the switch leaves, not the current ones.
 	const target = name === undefined ? undefined : { preset: name };
 	const preview = settings.previewSessionModelPreset(target);
-	const candidates = roleModelCandidates(session, preview);
-	const live = resolvePresetDefault(session, candidates, settings, preview);
+	const live = resolvePresetDefault(session, settings, preview);
 	if (typeof live === "string") return { kind: "unavailable", reason: live };
 
 	cfgModelRoles.clearOverride(settings);
 	session.setModelPreset(target);
-	if (name === undefined) cfgModelPreset.unset(settings);
-	else cfgModelPreset.set(settings, name);
+	const reason = await activatePresetDefault(session, live);
+	return reason === undefined ? { kind: "switched", ...live } : { kind: "failed", reason };
+}
+
+/** A new transcript owns its roles even if its default model is temporarily unavailable. */
+export async function resetModelPresetForNewSession(
+	settings: Settings,
+	session: ModelPresetSession,
+): Promise<string | undefined> {
+	const preset = defaultSessionModelPreset(settings);
+	if (sameSessionModelPreset(settings.sessionModelPreset, preset)) return undefined;
+	settings.setSessionModelPreset(preset);
+	return activatePresetDefault(session, resolvePresetDefault(session, settings));
+}
+
+async function activatePresetDefault(
+	session: ModelPresetSession,
+	live: PresetDefault | string,
+): Promise<string | undefined> {
 	if (session.scopedModelsFromSettings) await session.refreshScopedModels();
+	if (typeof live === "string") return live;
 	try {
 		await session.setModel(live.model, "default", { persist: false });
 	} catch (error) {
-		return { kind: "failed", reason: errorMessage(error) };
+		return errorMessage(error);
 	}
 	// setModel re-applies the model's default or keeps the current level; the preset decides instead.
 	// `:inherit` means "no explicit level": leave what setModel applied rather than clearing the session level.
 	if (live.thinkingLevel !== undefined && live.thinkingLevel !== ThinkingLevel.Inherit) {
 		session.setThinkingLevel(live.thinkingLevel);
 	}
-	return { kind: "switched", model: live.model, thinkingLevel: live.thinkingLevel };
+	return undefined;
 }
 
 /**
