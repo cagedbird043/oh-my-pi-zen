@@ -13,6 +13,7 @@
  * fails while an entry is missing or stale.
  */
 import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { cfgModelRoleStorage } from "../config/model-settings";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgCompactionMethodOrder } from "../session/context-settings";
@@ -97,6 +98,9 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	}),
 	changed(cfgCompactionMethodOrder, ["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"], {
 		unannounced: "Only swaps two fallback methods; whoever set an order chose it deliberately and keeps it.",
+	}),
+	changed(cfgModelRoleStorage, "global", {
+		unannounced: "Zen already shipped this default; whoever saved a storage scope chose it over that and keeps it.",
 	}),
 ];
 

@@ -869,14 +869,18 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					return;
 				}
 				const active = findActiveModelPreset(ctx.settings);
+				const current = ctx.settings.sessionModelPreset?.preset;
 				// Preset names never hold spaces or parentheses, so this entry cannot collide with one.
-				const options = ctx.settings.sessionModelPreset ? [...names, NO_PRESET_OPTION] : names;
+				const options = current ? [...names, NO_PRESET_OPTION] : names;
 				// Opens on the preset in use; typing filters, as in the other pickers.
 				const picked = await ctx.showHookSelector(
-					"Switch to model preset",
-					options,
+					current ? "Switch to model preset" : "Switch to model preset (current: custom)",
+					options.map(name => ({
+						label: name,
+						description: name === current ? (active ? "Current" : "Current (modified)") : undefined,
+					})),
 					{
-						initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
+						initialIndex: current === undefined ? undefined : Math.max(0, names.indexOf(current)),
 						searchable: true,
 					},
 					{ kind: "user" },
