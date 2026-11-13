@@ -19,6 +19,7 @@ import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "../session/agent-session";
 import { cfgDefaultThinkingLevel } from "../session/settings";
+import { EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "../session/session-entries";
 import { pickDefaultAvailableModel, resolveModelRoleValue, scopeAllowList } from "./model-resolver";
 import { cfgModelPresets, type ModelPreset } from "./model-settings";
 import type { Settings, SettingProvenance } from "./settings";
@@ -142,6 +143,61 @@ export function findActiveModelPreset(settings: Settings): string | undefined {
 	});
 }
 
+const MODEL_PRESET_ENTRY = "model-preset";
+
+export interface SessionModelPreset {
+	name: string;
+	model: string;
+	thinkingLevel?: string;
+	modelOverridden: boolean;
+	thinkingOverridden: boolean;
+}
+
+/** Read the latest selection on this branch and any subsequent model/effort changes. */
+export function getSessionModelPreset(entries: readonly SessionEntry[]): SessionModelPreset | undefined {
+	let model: string | undefined;
+	let thinking: string | null | undefined;
+	let hasThinking = false;
+	for (let index = entries.length - 1; index >= 0; index--) {
+		const entry = entries[index];
+		if (entry.type === "custom" && entry.customType === MODEL_PRESET_ENTRY) {
+			const data = entry.data;
+			if (!isRecord(data) || typeof data.name !== "string" || typeof data.model !== "string") continue;
+			const thinkingLevel = typeof data.thinkingLevel === "string" ? data.thinkingLevel : undefined;
+			return {
+				name: data.name,
+				model: data.model,
+				thinkingLevel,
+				modelOverridden: model !== undefined,
+				thinkingOverridden: hasThinking && (thinking ?? undefined) !== thinkingLevel,
+			};
+		}
+		if (entry.type === "model_change" && entry.role !== EPHEMERAL_MODEL_CHANGE_ROLE) model ??= entry.model;
+		if (!hasThinking && entry.type === "thinking_level_change") {
+			thinking = entry.configured ?? entry.thinkingLevel;
+			hasThinking = true;
+		}
+	}
+	return undefined;
+}
+
+/** Restore only the session's effective settings; saved defaults remain untouched. */
+export function restoreSessionModelPreset(
+	settings: Settings,
+	entries: readonly SessionEntry[],
+): { selection: SessionModelPreset | undefined; warning?: string } {
+	const selection = getSessionModelPreset(entries);
+	const lookup = selection ? getModelPreset(settings, selection.name) : undefined;
+	settings.setSessionModelPreset(lookup?.kind === "found" ? lookup.preset : undefined);
+	if (selection && lookup?.kind !== "found") {
+		return {
+			selection,
+			warning: `Model preset "${selection.name}" ${lookup?.kind === "invalid" ? `is invalid: ${lookup.reason}` : "was not found"}. Using configured defaults.`,
+		};
+	}
+	return { selection };
+}
+
 /**
  * Save the effective role assignments and `defaultThinkingLevel` as `name` in the
  * global config, overwriting a preset of the same name. Only this entry is
@@ -262,6 +318,8 @@ export type ModelPresetSession = Pick<
 	| "scopedModelsFromSettings"
 	| "refreshScopedModels"
 	| "modelRegistry"
+	| "sessionManager"
+	| "configuredThinkingLevel"
 >;
 
 /**
@@ -388,6 +446,7 @@ async function applyModelPresetLocked(
 		return { kind: "unavailable", reason };
 	}
 
+	settings.setSessionModelPreset(undefined);
 	settings.replaceModelRoles(preset.modelRoles);
 	if (preset.defaultThinkingLevel !== undefined) {
 		cfgDefaultThinkingLevel.set(settings, preset.defaultThinkingLevel);
@@ -405,6 +464,11 @@ async function applyModelPresetLocked(
 	if (live.thinkingLevel !== undefined && live.thinkingLevel !== ThinkingLevel.Inherit) {
 		session.setThinkingLevel(live.thinkingLevel);
 	}
+	session.sessionManager.appendCustomEntry(MODEL_PRESET_ENTRY, {
+		name,
+		model: `${live.model.provider}/${live.model.id}`,
+		thinkingLevel: session.configuredThinkingLevel(),
+	});
 	return {
 		kind: "switched",
 		model: live.model,
