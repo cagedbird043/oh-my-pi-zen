@@ -719,7 +719,7 @@ describe("ModelHub", () => {
 
 	describe("assignment strips", () => {
 		test("Enter opens the role strip; assigning fires onAssign and opens the thinking strip", () => {
-			const { hub, onAssign } = createHub([GPT_55], { scoped: true });
+			const { hub, onAssign } = createHub([GPT_55], { scoped: true, settings: { modelRoleStorage: "global" } });
 			press(hub, ENTER, ENTER); // sidebar → model list → strip
 			expectText(footer(hub), ["default", "retry-fallback"], ["project default", "global default"]);
 			press(hub, ENTER); // assign to default (first chip)
@@ -910,7 +910,10 @@ describe("ModelHub", () => {
 		});
 
 		test("overflowing role strip scrolls left so the selected chip stays visible", () => {
-			const { hub } = createHub([makeModel("test", "narrow-strip-model")], { scoped: true });
+			const { hub } = createHub([makeModel("test", "narrow-strip-model")], {
+				scoped: true,
+				settings: { modelRoleStorage: "global" },
+			});
 			press(hub, ENTER, ENTER);
 			expect(footer(hub)).not.toContain("…"); // every chip fits at full width
 			press(hub, LEFT); // wrap to the trailing retry-fallback chip
