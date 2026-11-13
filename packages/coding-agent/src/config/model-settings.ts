@@ -183,7 +183,7 @@ export const cfgModelRoleStorage = register({
 	id: "modelRoleStorage",
 	type: "enum",
 	values: ["global", "project", "session"] as const,
-	default: "global",
+	default: "session",
 	ui: {
 		tab: "model",
 		group: "Prompt",

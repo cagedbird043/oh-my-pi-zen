@@ -455,7 +455,7 @@ describe("model presets", () => {
 		};
 		const legacyFile = await writeSession();
 		const otherLegacyFile = await writeSession();
-		const settings = isolated({ default: SONNET, smol: SONNET });
+		const settings = isolated({ default: SONNET, smol: SONNET }, { modelRoleStorage: "global" });
 		cfgModelPresets.setEntry(settings, "opus", { modelRoles: { default: OPUS } });
 		const session = createSession(
 			settings,
@@ -835,6 +835,7 @@ describe("model presets", () => {
 
 		it("another instance's switch changes the preset new sessions start on, not a running session's roles", async () => {
 			await writeYaml(box.configPath, {
+				modelRoleStorage: "global",
 				modelRoles: { default: SONNET },
 				modelPresets: {
 					opus: { modelRoles: { default: OPUS } },
