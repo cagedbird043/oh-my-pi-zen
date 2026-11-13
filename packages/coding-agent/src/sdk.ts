@@ -282,6 +282,7 @@ import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
+import { restoreSessionModelPreset } from "./config/model-presets";
 import { SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
@@ -2479,13 +2480,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let existingSession = logger.time("loadSessionContext", () => sessionManager.buildSessionContext());
 	await secrets.load(existingBranch, options.inheritedNamedSecrets);
 	const hasExistingSession = existingBranch.length > 0;
-	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
+	const restoredPreset = restoreSessionModelPreset(settings, existingBranch);
+	const hasThinkingEntry =
+		(!restoredPreset.selection || restoredPreset.selection.thinkingOverridden) &&
+		existingBranch.some(entry => entry.type === "thinking_level_change");
 	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
 	// Saved model selectors use exact provider lookup, unlike configured model
 	// patterns, which can also be raw aggregator IDs or resolve through aliases.
 	const sessionModelStrings =
-		!hasExplicitModel && hasExistingSession
+		!hasExplicitModel && hasExistingSession && (!restoredPreset.selection || restoredPreset.selection.modelOverridden)
 			? getRestorableSessionModels(existingSession.models, sessionManager.getLastModelChangeRole())
 			: [];
 	const modelMatchPreferences = getModelMatchPreferences(settings);
@@ -7025,7 +7029,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionsResult,
 			setToolUIContext,
 			mcpManager: ownedMcpManager ?? (mcpManager instanceof MCPManager ? mcpManager : undefined),
-			modelFallbackMessage,
+			modelFallbackMessage: [restoredPreset.warning, modelFallbackMessage].filter(Boolean).join("\n") || undefined,
 			lspServers,
 			startBackgroundModelDiscovery: startRuntimeDiscovery,
 			hydrateDeferredModelCaches: fullStartupModelCaches === undefined ? hydrateFullStartupModelCaches : undefined,
