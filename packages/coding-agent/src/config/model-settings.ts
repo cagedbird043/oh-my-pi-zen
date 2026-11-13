@@ -211,7 +211,7 @@ export const cfgModelPresets = register({
 	default: EMPTY_MODEL_PRESETS_RECORD,
 });
 
-/** The preset new sessions start on: the last one `/modelpreset switch` applied. */
+/** Default preset for new sessions. Each session records its own choice. */
 export const cfgModelPreset = register({ id: "modelPreset", type: "string", default: undefined });
 
 export const cfgModelTags = register({ id: "modelTags", type: "record", default: EMPTY_MODEL_TAGS_RECORD });
