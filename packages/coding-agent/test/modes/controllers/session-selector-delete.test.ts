@@ -43,7 +43,7 @@ describe("session picker delete confirmation", () => {
 		expect(picker.screen()).toContain("Alpha");
 		expect(picker.screen()).not.toContain("Beta");
 
-		picker.press("enter");
+		picker.press("up", "enter");
 		await deletes();
 		const screen = picker.screen();
 		expect(onDelete).toHaveBeenCalledTimes(1);
@@ -52,6 +52,20 @@ describe("session picker delete confirmation", () => {
 		expect(screen).not.toContain("Delete session?");
 		if (error) expect(screen).toContain(error);
 		else expect(screen).not.toContain("Error:");
+	});
+
+	it("Backspace opens delete confirmation, but Enter without choosing Yes leaves the session intact", () => {
+		const { picker, onDelete } = mount(async () => true);
+
+		picker.press("backspace");
+		expect(picker.screen()).toContain("Delete session?");
+
+		picker.press("enter");
+		expect(onDelete).not.toHaveBeenCalled();
+		const screen = picker.screen();
+		expect(screen).toContain("Alpha");
+		expect(screen).toContain("Beta");
+		expect(screen).not.toContain("Delete session?");
 	});
 
 	it("Backspace with a non-empty search query edits the query, not the session", async () => {
