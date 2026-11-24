@@ -1004,8 +1004,11 @@ export function isEmptySession(session: SessionInfo): boolean {
 	return true;
 }
 
-function visibleInPicker(session: SessionInfo, pinnedIds: ReadonlySet<string>): boolean {
-	return !isForeignSession(session) && (pinnedIds.has(session.id) || !isEmptySession(session));
+function visibleInPicker(session: SessionInfo, pinnedIds: ReadonlySet<string>, currentSessionPath?: string): boolean {
+	return (
+		!isForeignSession(session) &&
+		(session.path === currentSessionPath || pinnedIds.has(session.id) || !isEmptySession(session))
+	);
 }
 
 /**
@@ -1019,16 +1022,17 @@ export interface PickerListing extends SessionListing<SessionInfo> {
 
 /**
  * Resume-picker listing of `sessionDir` plus `siblingDirs` (the folder's
- * session directories in other worktrees). `sessions` holds validated cached
- * rows plus rows from history.db's title index. When neither yields a row,
- * scan newest files only until there is something to show. `complete` settles
- * with every eligible session, newest first, unpinned empties dropped.
+ * session directories in other worktrees). `sessions` holds the active session,
+ * validated cached rows and available indexed titles. When those yield no rows,
+ * scan the newest files until there is something to show. `complete` settles
+ * with every eligible session, newest first.
  */
 export async function listSessionsForPicker(
 	sessionDir: string,
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	siblingDirs: readonly string[] = [],
+	currentSessionPath?: string,
 ): Promise<PickerListing> {
 	let files: string[];
 	try {
@@ -1036,7 +1040,7 @@ export async function listSessionsForPicker(
 	} catch {
 		return settledListing([]);
 	}
-	return pickerListing(files, storage, pinnedIds);
+	return pickerListing(files, storage, pinnedIds, false, currentSessionPath);
 }
 
 /** Warm session mentions from indexed titles without recovering backups or opening transcripts. */
@@ -1079,6 +1083,7 @@ async function pickerListing(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
 	dedupeAliases = false,
+	currentSessionPath?: string,
 ): Promise<PickerListing> {
 	const useIndex = storage instanceof FileSessionStorage;
 	const titles = useIndex ? listSessionTitles() : new Map<string, string>();
@@ -1087,8 +1092,14 @@ async function pickerListing(
 	const missing: StatedSessionFile[] = [];
 	for (const entry of await statNewestFirst(files, storage, dedupeAliases)) {
 		const cached = validScanEntry(cache, `s\0${entry.file}`, entry.stat);
-		if (!cached) missing.push(entry);
-		else if (cached.info && visibleInPicker(cached.info, pinnedIds)) visible.push({ ...cached.info });
+		if (!cached) {
+			if (entry.file === currentSessionPath) {
+				const row = await scanSessionFile(entry.file, storage, true, entry.stat);
+				if (row && visibleInPicker(row, pinnedIds, currentSessionPath)) visible.push(row);
+			} else missing.push(entry);
+		} else if (cached.info && visibleInPicker(cached.info, pinnedIds, currentSessionPath)) {
+			visible.push({ ...cached.info });
+		}
 	}
 
 	const finish = (): SessionInfo[] => {
