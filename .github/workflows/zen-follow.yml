@@ -96,8 +96,8 @@ jobs:
            run: |
               tmp="$(mktemp -d)"
               tarball="$(npm pack "@oh-my-pi/pi-natives-linux-x64@${NEXT#v}" --ignore-scripts --pack-destination "$tmp" | tail -n1)"
-              tar -xzf "$tmp/$tarball" -C "$tmp" package/pi_natives.linux-x64-modern.node
-              cp "$tmp/package/pi_natives.linux-x64-modern.node" packages/natives/native/
+              tar -xzf "$tmp/$tarball" -C "$tmp" package/pi_natives.linux-x64.node
+              cp "$tmp/package/pi_natives.linux-x64.node" packages/natives/native/
 
          - name: Check
            if: steps.ready.outputs.ready == 'true'
