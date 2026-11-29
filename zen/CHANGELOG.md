@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [19.3.0-zen.1] - 2026-11-29
+
+### Changed
+
+- 跟进上游 19.3.0，保留 Zen 的流式输出逐行定稿、`/redraw` 和会话模型预设。
+  Rebased onto upstream 19.3.0, retaining Zen's line-by-line scrollback, `/redraw`, and session model presets.
+
+### Fixed
+
+- 吸收上游对独立图片裁切、流式代码块滚动历史和 Tern 画面恢复的修复。
+  Includes upstream fixes for clipped standalone images, streaming code scrollback, and Tern surface recovery.
+
 ## [19.2.1-zen.2] - 2026-11-27
 
 ### Added
