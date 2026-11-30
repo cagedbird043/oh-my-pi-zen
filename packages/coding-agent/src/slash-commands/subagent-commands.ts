@@ -47,6 +47,7 @@ export const SUBAGENT_COMMANDS: Readonly<Record<string, SubagentCommandSpec>> = 
 		},
 	},
 	model: { tui: true, allow: anyArgs },
+	redraw: { tui: true, allow: anyArgs },
 	retry: { tui: true, allow: anyArgs },
 	switch: { tui: true, allow: anyArgs },
 	usage: {
