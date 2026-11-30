@@ -2067,7 +2067,7 @@ export class InputController {
 		);
 	}
 
-	/** Submit editor text to the focused subagent session (chat and continue shortcuts only). */
+	/** Submit chat, continue shortcuts, or viewer-scoped commands to the focused view. */
 	async #submitToFocusedSession(
 		text: string,
 		streamingBehavior: "steer" | "followUp",

@@ -8,6 +8,7 @@ import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extens
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { cfgExtensionAssistantTextRenderers } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -282,8 +283,8 @@ describe("inline click-to-focus geometry", () => {
 		return statuses;
 	}
 
-	function appendReply(text: string, timestamp = 1): void {
-		session.sessionManager.appendMessage({
+	function appendReply(text: string, timestamp = 1, manager = session.sessionManager): void {
+		manager.appendMessage({
 			role: "assistant",
 			content: [{ type: "text", text }],
 			api: "anthropic-messages",
@@ -301,6 +302,50 @@ describe("inline click-to-focus geometry", () => {
 			timestamp,
 		});
 	}
+
+	it("restores lost terminal scrollback with /redraw without leaving the focused subagent", async () => {
+		const id = "RedrawWorker";
+		const manager = SessionManager.inMemory();
+		const worker = new AgentSession({
+			agent: new Agent({ initialState: { model: session.model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: manager,
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
+		const registry = AgentRegistry.global();
+		registry.register({ id, displayName: id, kind: "sub", parentId: "Main", session: worker, status: "running" });
+		try {
+			appendReply("Main transcript marker.");
+			appendReply("Early worker reply.", 1, manager);
+			for (let i = 0; i < 40; i++) appendReply(`Worker filler ${i}.`, i + 2, manager);
+			appendReply("Latest worker reply.", 42, manager);
+			await mode.init({ suppressWelcomeIntro: true });
+			void mode.getUserInput();
+			await mode.focusAgentSession(id);
+			await term.waitFor(screen => screen.some(row => row.includes("Latest worker reply.")));
+			await term.settle();
+			const inHistory = () => term.scrollback().filter(row => row.includes("Early worker reply."));
+			expect(inHistory()).toHaveLength(1);
+
+			// The terminal dropped its saved lines; the app still has the transcript.
+			term.engine.write("\x1b[3J");
+			expect(inHistory()).toHaveLength(0);
+			term.type("/redraw");
+			term.press("enter");
+			await term.waitFor(() => inHistory().length > 0);
+			await term.settle();
+
+			expect(inHistory()).toHaveLength(1);
+			expect(term.text()).toContain("Latest worker reply.");
+			expect(term.text()).not.toContain("Main transcript marker.");
+			expect(mode.focusedAgentId).toBe(id);
+			expect(mode.composer.text()).toBe("");
+		} finally {
+			await mode.unfocusSession();
+			registry.unregister(id);
+			await worker.dispose();
+		}
+	});
 
 	/** A one-line panel that records the text (or id) of every key it takes. */
 	function keyCatcher(text: string, keys: string[]) {
