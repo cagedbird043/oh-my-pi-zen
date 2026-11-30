@@ -303,7 +303,7 @@ describe("inline click-to-focus geometry", () => {
 		});
 	}
 
-	it("restores lost terminal scrollback with /redraw without leaving the focused subagent", async () => {
+	it("replays the settled terminal view on subagent entry and exit, and still supports /redraw", async () => {
 		const id = "RedrawWorker";
 		const manager = SessionManager.inMemory();
 		const worker = new AgentSession({
@@ -315,31 +315,53 @@ describe("inline click-to-focus geometry", () => {
 		const registry = AgentRegistry.global();
 		registry.register({ id, displayName: id, kind: "sub", parentId: "Main", session: worker, status: "running" });
 		try {
-			appendReply("Main transcript marker.");
-			appendReply("Early worker reply.", 1, manager);
-			for (let i = 0; i < 40; i++) appendReply(`Worker filler ${i}.`, i + 2, manager);
-			appendReply("Latest worker reply.", 42, manager);
+			for (let i = 1; i <= 42; i++) {
+				appendReply(`Main reply ${i}.`, i);
+				appendReply(`Worker reply ${i}.`, i, manager);
+			}
 			await mode.init({ suppressWelcomeIntro: true });
 			void mode.getUserInput();
+			const reloadTodos = mode.reloadTodos.bind(mode);
+			let clearedMainHistory = false;
+			vi.spyOn(mode, "reloadTodos").mockImplementation(async target => {
+				await reloadTodos(target);
+				const name = target === worker ? "Worker" : "Main";
+				await term.waitFor(screen => screen.some(row => row.includes(`${name} reply 42.`)));
+				await term.settle();
+				// Lose terminal scrollback after the new transcript's initial commit painted.
+				term.engine.write("\x1b[3J");
+				if (target === session) clearedMainHistory = true;
+			});
 			await mode.focusAgentSession(id);
-			await term.waitFor(screen => screen.some(row => row.includes("Latest worker reply.")));
+			const workerHistory = () => term.scrollback().filter(row => row.includes("Worker reply 1."));
+			await term.waitFor(() => workerHistory().length > 0);
 			await term.settle();
-			const inHistory = () => term.scrollback().filter(row => row.includes("Early worker reply."));
-			expect(inHistory()).toHaveLength(1);
+			expect(workerHistory()).toHaveLength(1);
+			expect(term.text()).not.toContain("Main reply");
+			expect(mode.focusedAgentId).toBe(id);
 
 			// The terminal dropped its saved lines; the app still has the transcript.
 			term.engine.write("\x1b[3J");
-			expect(inHistory()).toHaveLength(0);
+			expect(workerHistory()).toHaveLength(0);
 			term.type("/redraw");
 			term.press("enter");
-			await term.waitFor(() => inHistory().length > 0);
+			await term.waitFor(() => workerHistory().length > 0);
 			await term.settle();
 
-			expect(inHistory()).toHaveLength(1);
-			expect(term.text()).toContain("Latest worker reply.");
-			expect(term.text()).not.toContain("Main transcript marker.");
+			expect(workerHistory()).toHaveLength(1);
+			expect(term.text()).toContain("Worker reply 42.");
+			expect(term.text()).not.toContain("Main reply");
 			expect(mode.focusedAgentId).toBe(id);
 			expect(mode.composer.text()).toBe("");
+
+			term.press("esc");
+			const mainHistory = () => term.scrollback().filter(row => row.includes("Main reply 1."));
+			await term.waitFor(() => clearedMainHistory && mainHistory().length > 0);
+			await term.settle();
+			expect(mainHistory()).toHaveLength(1);
+			expect(term.text()).toContain("Main reply 42.");
+			expect(term.text()).not.toContain("Worker reply");
+			expect(mode.focusedAgentId).toBeUndefined();
 		} finally {
 			await mode.unfocusSession();
 			registry.unregister(id);
