@@ -149,7 +149,7 @@ const OMP_STATUS_LINE_RE = /^\s*in:\s+\d+\s+out:\s+\d+(?:\s+cache\s+\S+)?\s+t:\s
 
 /**
  * Slash commands that also run from a focused subagent view, keyed by canonical name to
- * a check on their arguments: viewer-scoped reads, plus the model and effort controls,
+ * a check on their arguments: viewer-scoped reads and redraw, plus the model and effort controls,
  * which act on the focused agent's session. Every other command (and mutating forms such
  * as `/usage reset`, which spends a saved rate-limit reset, or `/jobs kill`, which cancels
  * a running job) still needs the main session.
@@ -164,6 +164,7 @@ const FOCUSED_VIEW_COMMANDS: Record<string, (args: string) => boolean> = {
 		return !verb || (verb === "full" && !rest);
 	},
 	model: () => true,
+	redraw: () => true,
 	retry: () => true,
 	switch: () => true,
 	usage: args => {
@@ -1731,7 +1732,7 @@ export class InputController {
 		);
 	}
 
-	/** Submit editor text to the focused subagent session (chat and continue shortcuts only). */
+	/** Submit chat, continue shortcuts, or viewer-scoped commands to the focused view. */
 	async #submitToFocusedSession(text: string, streamingBehavior: "steer" | "followUp"): Promise<void> {
 		const target = this.ctx.viewSession;
 		const draftText = this.ctx.composer.text();
@@ -1760,7 +1761,7 @@ export class InputController {
 				// from it, /export writes it (with its own subagents), /jobs lists the focused
 				// agent's jobs without a way to cancel them, /usage reports account-wide limits,
 				// /model, /switch, /effort change the focused agent's model and thinking, and
-				// /retry retries the focused agent's last failed turn.
+				// /retry retries its last failed turn. /redraw replays the transcript on screen.
 				this.#recordSlashCommandUsage(text);
 				const input = images ? { images, imageLinks } : undefined;
 				if ((await executeBuiltinSlashCommand(text, { ctx: this.ctx, input })) === true) {

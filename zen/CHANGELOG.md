@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [19.3.0-zen.2] - 2026-11-30
+
+### Fixed
+
+- 在子代理视图中可直接用 `/redraw` 恢复当前会话的滚动历史，无需返回主会话。
+  Use `/redraw` in a subagent view to restore its scrollback without returning to the main session.
+
 ## [19.3.0-zen.1] - 2026-11-29
 
 ### Changed
