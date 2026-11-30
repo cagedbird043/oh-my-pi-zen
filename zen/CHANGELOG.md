@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- 进入或退出子代理视图时自动重绘当前会话的终端滚动历史。
+  Entering or leaving a subagent view redraws the current session's terminal scrollback.
+
 ## [19.3.0-zen.2] - 2026-11-30
 
 ### Fixed
