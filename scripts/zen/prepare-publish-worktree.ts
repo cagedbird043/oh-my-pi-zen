@@ -28,13 +28,9 @@ import {
 
 const repoRoot = path.resolve(import.meta.dir, "../..");
 const textExtension = /\.(?:[cm]?[jt]sx?|json|jsonc|md|txt|html|css|ya?ml|kdl)$/;
-const nativeFilenames = {
-	"linux-x64": "pi_natives.linux-x64-modern.node",
-	"darwin-arm64": "pi_natives.darwin-arm64.node",
-	"linux-arm64": "pi_natives.linux-arm64.node",
-	"android-arm64": "pi_natives.android-arm64.node",
-	"win32-x64": "pi_natives.win32-x64-baseline.node",
-} satisfies Record<(typeof nativeTags)[number], string>;
+function nativeFilename(tag: (typeof nativeTags)[number]): string {
+	return `pi_natives.${tag}.node`;
+}
 interface WorkspaceRoot {
 	workspaces: { packages: string[]; catalog: Record<string, string> };
 }
@@ -134,7 +130,7 @@ async function prepare(): Promise<void> {
 	const windowsAddon = argument("--windows-addon");
 	if (!version || !output || !addon || !androidAddon || !windowsAddon)
 		throw new Error(
-			"Usage: bun scripts/zen/prepare-publish-worktree.ts --version X.Y.Z-zen.N --output <new-directory> --linux-addon <pipewire-addon.node> --android-addon <android-addon.node> --windows-addon <win32-x64-baseline-addon.node>",
+			"Usage: bun scripts/zen/prepare-publish-worktree.ts --version X.Y.Z-zen.N --output <new-directory> --linux-addon <pipewire-addon.node> --android-addon <android-addon.node> --windows-addon <win32-x64-addon.node>",
 		);
 	const upstream = (await Bun.file(path.join(repoRoot, "packages/natives/package.json")).json()).version as string;
 	if (zenVersion(upstream, version.split("-zen.")[1] ?? "") !== version)
@@ -157,7 +153,6 @@ async function prepare(): Promise<void> {
 		found.set(manifest.name.slice("@oh-my-pi/".length), relative);
 	}
 	for (const name of workspacePackages) if (!found.has(name)) throw new Error(`Missing workspace package ${name}`);
-	await buildExportViewer({ check: true });
 	await fs.mkdir(destination); // Refuse to overwrite a previous staging tree.
 	const excluded: Record<string, true> = {
 		".git": true,
@@ -182,13 +177,13 @@ async function prepare(): Promise<void> {
 	await fs.unlink(zenChangelog);
 	await fs.copyFile(path.join(destination, "zen/CHANGELOG.md"), zenChangelog);
 	const stagedNative = path.join(destination, "packages/natives/native");
-	await fs.copyFile(path.resolve(addon), path.join(stagedNative, nativeFilenames["linux-x64"]));
-	await fs.copyFile(path.resolve(androidAddon), path.join(stagedNative, nativeFilenames["android-arm64"]));
-	await fs.copyFile(path.resolve(windowsAddon), path.join(stagedNative, nativeFilenames["win32-x64"]));
+	await fs.copyFile(path.resolve(addon), path.join(stagedNative, nativeFilename("linux-x64")));
+	await fs.copyFile(path.resolve(androidAddon), path.join(stagedNative, nativeFilename("android-arm64")));
+	await fs.copyFile(path.resolve(windowsAddon), path.join(stagedNative, nativeFilename("win32-x64")));
 	const download = await fs.mkdtemp(path.join(os.tmpdir(), "zen-official-addons-"));
 	try {
 		for (const tag of ["darwin-arm64", "linux-arm64"] as const) {
-			const filename = nativeFilenames[tag];
+			const filename = nativeFilename(tag);
 			const packed =
 				await $`npm pack ${`@oh-my-pi/pi-natives-${tag}@${upstream}`} --ignore-scripts --json --pack-destination ${download}`.quiet();
 			await $`tar -xzf ${path.join(download, packedFilename(packed.text()))} -C ${download} ${`package/${filename}`}`;
@@ -199,7 +194,7 @@ async function prepare(): Promise<void> {
 	}
 	await transformTree(destination, version);
 	for (const tag of nativeTags) {
-		await $`bun scripts/stamp-native-version.ts ${path.join(stagedNative, nativeFilenames[tag])} --version ${version}`.cwd(
+		await $`bun scripts/stamp-native-version.ts ${path.join(stagedNative, nativeFilename(tag))} --version ${version}`.cwd(
 			destination,
 		);
 	}
