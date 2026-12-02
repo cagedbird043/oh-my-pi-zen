@@ -19,9 +19,9 @@ permissions:
    id-token: write
 
 env:
-   ADDON: packages/natives/native/pi_natives.linux-x64-modern.node
+   ADDON: packages/natives/native/pi_natives.linux-x64.node
    ANDROID_ADDON: packages/natives/native/pi_natives.android-arm64.node
-   WINDOWS_ADDON: packages/natives/native/pi_natives.win32-x64-baseline.node
+   WINDOWS_ADDON: packages/natives/native/pi_natives.win32-x64.node
 
 jobs:
    linux-addon:
@@ -41,7 +41,7 @@ jobs:
            uses: actions/cache@v4
            with:
               path: ${{ env.ADDON }}
-              key: zen-addon-linux-x64-modern-pipewire-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**') }}
+              key: zen-addon-linux-x64-v2-pipewire-v1-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**') }}
          - name: Install native build deps
            if: steps.addon.outputs.cache-hit != 'true'
            run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libclang-dev pkg-config cmake
@@ -115,7 +115,7 @@ jobs:
            uses: actions/cache@v4
            with:
               path: ${{ env.WINDOWS_ADDON }}
-              key: zen-addon-win32-x64-baseline-v1-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**') }}
+              key: zen-addon-win32-x64-v2-v1-${{ hashFiles('.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**') }}
          - name: Cache cargo dependencies
            if: steps.addon.outputs.cache-hit != 'true'
            uses: Swatinem/rust-cache@v2
@@ -125,7 +125,7 @@ jobs:
            if: steps.addon.outputs.cache-hit != 'true'
            shell: pwsh
            env:
-              RUSTFLAGS: -C target-cpu=x86-64-v2 -C target-feature=+crt-static
+              RUSTFLAGS: -C target-cpu=x86-64-v2 -Z tune-cpu=generic -C target-feature=+crt-static
            run: |
               cargo build --locked -p omp-natives --profile ci --target x86_64-pc-windows-msvc
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
