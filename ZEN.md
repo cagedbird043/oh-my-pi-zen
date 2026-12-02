@@ -13,7 +13,7 @@
 - 变基前先串行安装新 tag 的 `rust-toolchain.toml` 所需工具链、组件与 Android target，再并行构建，避免多个 rustup 同时首次安装同一工具链。
 - 适配桌面输入与监控代码时，平台 cfg 要覆盖类型、字段、方法及调用方；Android 不提供桌面输入，必须用 NDK 交叉编译确认，不能只看 Linux 构建结果。
 - 桌面冲突适配除 addon 构建外，还要运行原生 desktop 回归：测试夹具也会因窗口、能力或请求结构新增字段而失编。合并 AX 写入实现时保留 zen 的可见性/启用状态准入检查，以及上游的超时、取消和写后读回校验。
-- 生成文件冲突先选择一侧作为可解析输入，再从合并后的源码重建：查看器用 `bun --cwd=packages/collab-web run gen:export-viewer --write`；规则用 `bun run gen:compat`；AnySearch 所在的模型目录用 `bun packages/catalog/scripts/generate-models.ts --provider web`，不重写其他 provider 的快照。
+- KDL 和模型目录冲突先选择一侧作为可解析输入，再从合并后的源码重建：规则用 `bun run gen:compat`；AnySearch 所在的模型目录用 `bun packages/catalog/scripts/generate-models.ts --provider web`，不重写其他 provider 的快照。
 - 新增或修改 KDL 的 `seed` 模型后，除 `bun run gen:compat` 外，还要用 `bun packages/catalog/scripts/generate-models.ts --provider <provider>` 更新对应目录快照；仅编译规则不会让新增条目出现在启动时的内置目录中。
 - upstream 的文件尽量不改；必须改的地方改动要小且集中，降低补丁适配冲突。
 - zen 专属内容放在 upstream 没有的路径（如本文件、`.omp/config.yml`、`.github/workflows/zen-*.yml`）。
@@ -45,7 +45,7 @@
 
 - 触发 CI 发布前，在本机演练可执行的构建、暂存和冒烟步骤。Windows x64 的 MSVC 构建由 GitHub 托管 runner 在发布前验证。
   1. `bun check` 与 `bun scripts/zen/run-tests.ts`。
-  2. 构建与 CI 兼容的 addon：linux-x64 addon 用 `cargo-zigbuild` 把 glibc 钉在 CI 的版本（`ubuntu-24.04` 为 2.39），宿主机 glibc 更新，直接构建的 addon 过不了可移植性冒烟：`RUSTFLAGS="-C target-cpu=x86-64-v3" CARGO_TARGET_DIR=/tmp/zen-zig-target cargo zigbuild -p omp-natives --profile ci --target x86_64-unknown-linux-gnu.2.39`，产物 `libpi_natives.so` 即 `pi_natives.linux-x64-modern.node`；android-arm64 addon 按 `android-addon` job 用本机 NDK 交叉构建（`cargo build -p omp-natives --profile ci --target aarch64-linux-android`）。
+  2. 构建与 CI 兼容的 addon：linux-x64 addon 用 `cargo-zigbuild` 把 glibc 钉在 CI 的版本（`ubuntu-24.04` 为 2.39），宿主机 glibc 更新，直接构建的 addon 过不了可移植性冒烟：`RUSTFLAGS="-C target-cpu=x86-64-v2 -Z tune-cpu=generic" CARGO_TARGET_DIR=/tmp/zen-zig-target cargo zigbuild -p omp-natives --profile ci --target x86_64-unknown-linux-gnu.2.39`，产物 `libpi_natives.so` 即 `pi_natives.linux-x64.node`；android-arm64 addon 按 `android-addon` job 用本机 NDK 交叉构建（`cargo build -p omp-natives --profile ci --target aarch64-linux-android`）。
   3. 用 Linux、Android addon 和已有的 Windows x64 构建产物演练 npm 暂存，对暂存树运行 `native-portability-smoke.ts`。
 - 手动运行 `.github/workflows/zen-release.yml`，或由其他 workflow 通过 `gh workflow run zen-release.yml` 触发 `workflow_dispatch`；不随 push 发布。
 - `zen_number` 指定 `N`；留空时查询 npm `latest`，同一 upstream 版本递增，否则从 `1` 开始。失败重跑时填写原 `N`，已存在的精确版本会跳过。
