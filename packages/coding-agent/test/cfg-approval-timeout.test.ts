@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CfgProtocolHandler, setCfgApprovalHost } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-protocol";
@@ -26,8 +27,6 @@ describe("cfg:// approval prompt wiring", () => {
 	let originalProject: string;
 	let testSession: TestSessionContext | undefined;
 	let mode: InteractiveMode | undefined;
-	/** When true the stubbed selector waits for the abort signal instead of answering. */
-	let hangSelector = false;
 
 	beforeEach(async () => {
 		tmp = path.join(os.tmpdir(), `omp-cfg-timeout-${Snowflake.next()}`);
@@ -38,7 +37,6 @@ describe("cfg:// approval prompt wiring", () => {
 		resetSettingsForTest();
 		await initTheme();
 		await Settings.init({ inMemory: true, cwd: tmp });
-		hangSelector = false;
 	});
 
 	afterEach(async () => {
@@ -61,7 +59,7 @@ describe("cfg:// approval prompt wiring", () => {
 
 	async function startMode(
 		askTimeout: number | undefined,
-		mcpManager?: MCPManager,
+		{ mcpManager, selector }: { mcpManager?: MCPManager; selector?: "pending" | "timeout" } = {},
 	): Promise<Array<number | undefined>> {
 		testSession = await createTestSession(
 			askTimeout === undefined ? {} : { settingsOverrides: { "ask.timeout": askTimeout } },
@@ -79,18 +77,19 @@ describe("cfg:// approval prompt wiring", () => {
 		spyOn(mode, "showHookConfirm").mockResolvedValue(true);
 		const seen: Array<number | undefined> = [];
 		spyOn(ExtensionUiController.prototype, "showCollabAwareSelector").mockImplementation(
-			async (_title: string, _options: unknown, dialogOptions?: { timeout?: number; signal?: AbortSignal }) => {
+			async (_title, _options, dialogOptions) => {
 				seen.push(dialogOptions?.timeout);
 				// Mirror the real dialog: a pre-aborted signal settles dismissed
 				// without presenting; otherwise wait for the abort like a user
 				// dismissal that only arrives via stop().
 				if (dialogOptions?.signal?.aborted) return undefined;
-				if (hangSelector) {
+				if (selector === "pending") {
 					const { promise, resolve } = Promise.withResolvers<undefined>();
 					dialogOptions?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
 					await promise;
 					return undefined;
 				}
+				if (selector === "timeout" && dialogOptions?.timeout !== undefined) dialogOptions.onTimeout?.();
 				return "Allow once";
 			},
 		);
@@ -123,23 +122,33 @@ describe("cfg:// approval prompt wiring", () => {
 
 	// #15080: the actual dialog must use the configured deadline, not a fixed 10s.
 	it.each([
-		[undefined, undefined],
+		[undefined, 120_000],
+		[0, undefined],
 		[45, 45_000],
 	] as const)(
 		"uses ask.timeout=%s for the approval deadline",
 		async (timeout, expected) => {
 			const seen = await startMode(timeout);
-			await driveWrite();
+			expect(outcomeOf(await driveWrite())).toBe("applied");
 			expect(seen).toEqual([expected]);
 		},
 		60_000,
 	);
 
+	it("rejects a default-deadline approval even when the selector auto-picks Allow once", async () => {
+		await startMode(undefined, { selector: "timeout" });
+		const { session } = testSession!;
+		const waits = spyOn(session, "waitForUser");
+
+		await expect(driveWrite()).rejects.toThrow(/did not answer the approval prompt.*in time/);
+		expect(cfgAdvisorEnabled.get(session.settings)).toBe(false);
+		expect(waits).not.toHaveBeenCalled();
+	}, 60_000);
+
 	it.each(["mode stops", "turn aborts"] as const)(
 		"declines pending approval when %s",
 		async reason => {
-			hangSelector = true;
-			const seen = await startMode(undefined);
+			const seen = await startMode(0, { selector: "pending" });
 			const turn = new AbortController();
 			const first = driveWrite(turn.signal);
 			// On shutdown both the current prompt and the write behind the mutex must settle.
@@ -154,10 +163,10 @@ describe("cfg:// approval prompt wiring", () => {
 		60_000,
 	);
 
-	it("runs the cfg://, auto-QA and MCP sign-in prompts as waits for the user", async () => {
+	it("runs untimed cfg://, auto-QA and MCP sign-in prompts as waits for the user", async () => {
 		const manager = new MCPManager(tmp, async () => ({ configs: {}, sources: {}, exaApiKeys: [] }));
 		const setAuthHandler = spyOn(manager, "setAuthHandler");
-		await startMode(undefined, manager);
+		await startMode(0, { mcpManager: manager });
 		const authHandler: MCPAuthHandler | undefined = setAuthHandler.mock.calls[0]?.[0];
 		const waits = spyOn(testSession!.session, "waitForUser");
 		spyOn(MCPCommandController.prototype, "handleMCPAuthChallenge").mockResolvedValue(undefined);
