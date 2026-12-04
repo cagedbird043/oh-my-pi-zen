@@ -17,7 +17,7 @@ import { cfgModelRoleStorage } from "../config/model-settings";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { cfgCompactionMethodOrder } from "../session/context-settings";
-import { cfgSteeringTarget } from "./settings";
+import { cfgAskTimeout, cfgSteeringTarget } from "./settings";
 
 /**
  * What the question tells the user, beyond the setting's name and values. Each is a sentence or two
@@ -101,6 +101,9 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	}),
 	changed(cfgModelRoleStorage, "global", {
 		unannounced: "Zen already shipped this default; whoever saved a storage scope chose it over that and keeps it.",
+	}),
+	changed(cfgAskTimeout, 0, {
+		unannounced: "Zen already shipped this default; whoever saved a timeout chose it over that and keeps it.",
 	}),
 ];
 
