@@ -70,7 +70,7 @@ A `<booldeck>` deck asks rapid-fire yes/no questions, one `<card name>` each. A 
 ## Limits & Caps
 
 - Unknown parameters are rejected because `AskTool.strict=true`.
-- `ask.timeout` defaults to `0` seconds (disabled). Plan mode always disables it.
+- `ask.timeout` defaults to `120` seconds. Set it to `0` to disable it. Plan mode always disables it.
 - In the fallback, `editor` prompts (textareas, prefilled inputs) have no timeout; `select` and `input` prompts do. Prompt surfaces that report presentation/reset events start or re-arm the deadline at those events; otherwise the timer starts when the prompt is requested.
 - `execute` first waits for every earlier call of its batch (`ctx.toolCall.earlierSettled`), an earlier `ask` included, because the dialog surface is shared.
 - A `<booldeck>` form holds only cards (hidden inputs aside); a deck beside other named controls, a card without a `name`, or two cards sharing one returns an error text result naming each problem, before anything is shown.
