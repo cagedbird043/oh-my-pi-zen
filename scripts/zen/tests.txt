@@ -48,3 +48,8 @@ packages/coding-agent/test/modes/components/session-selector-current.test.ts
 packages/coding-agent/test/modes/components/session-selector-complete.test.ts
 packages/coding-agent/test/ui/overlays/pickers/session-selector-preview.test.tsx
 packages/coding-agent/test/interactive-click-focus.test.ts
+packages/coding-agent/test/cfg-approval-timeout.test.ts
+packages/coding-agent/test/ask-timeout.test.ts
+packages/coding-agent/test/tools/ask.test.ts
+packages/coding-agent/test/settings-manager.test.ts
+packages/coding-agent/test/sdk-computer-user-wait.test.ts
