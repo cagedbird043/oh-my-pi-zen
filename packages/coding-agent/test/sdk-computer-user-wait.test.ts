@@ -1,7 +1,7 @@
 /**
- * Contract: in an SDK session, the dialogs a turn opens for the user's answer (`ask` through the tool UI context, a
- * tool approval through the extension runner's) end the computer turn's display hold while they wait, and the turn
- * holds again after the answer.
+ * Contract: in an SDK session, dialogs that pause a turn for the user's answer (an untimed `ask` or a tool approval)
+ * end the computer turn's display hold while they wait, and the turn holds again after the answer. A timed `ask`
+ * keeps the hold.
  */
 import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
@@ -31,7 +31,13 @@ describe("SDK session dialogs and the computer display hold", () => {
 	afterAll(() => kit[Symbol.asyncDispose]());
 
 	it.each([
-		{ lane: "`ask` waits", settings: {}, step: call("ask", { html: GO_ON_FORM }), answer: "Yes", held: false },
+		{
+			lane: "`ask` with its deadline disabled waits",
+			settings: { "ask.timeout": 0 },
+			step: call("ask", { html: GO_ON_FORM }),
+			answer: "Yes",
+			held: false,
+		},
 		{
 			lane: "a tool approval waits",
 			settings: { "tools.approvalMode": "always-ask" },
@@ -41,8 +47,8 @@ describe("SDK session dialogs and the computer display hold", () => {
 		},
 		// The turn goes on unattended past an `ask.timeout` deadline, so it keeps the hold.
 		{
-			lane: "a timed `ask` waits",
-			settings: { "ask.timeout": 30 },
+			lane: "`ask` with its default deadline waits",
+			settings: {},
 			step: call("ask", { html: GO_ON_FORM }),
 			answer: "Yes",
 			held: true,
