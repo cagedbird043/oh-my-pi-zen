@@ -2,10 +2,17 @@
 
 ## [Unreleased]
 
+## [19.4.3-zen.2] - 2026-12-05
+
 ### Changed
 
 - `ask` 默认等待 120 秒；无人应答时提交表单当前值并继续。设置 `ask.timeout: 0` 可关闭超时。
   `ask` now submits the current form values after 120 seconds without an answer and continues. Set `ask.timeout: 0` to disable the deadline.
+
+### Fixed
+
+- 恢复内置 Codex 目录遗漏的 GPT-5.6 Sol、GPT-5.6 Terra 和 Daybreak Blue 模型。
+  Restored GPT-5.6 Sol, GPT-5.6 Terra, and Daybreak Blue in the bundled Codex catalog.
 
 ## [19.4.3-zen.1] - 2026-12-04
 
