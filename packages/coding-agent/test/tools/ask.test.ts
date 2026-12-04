@@ -175,13 +175,14 @@ describe("AskTool form dialog", () => {
 		};
 		const settings = Settings.isolated({ "ask.timeout": 30, "ask.notify": "off" });
 		await ask({ formDialog });
+		await ask({ formDialog }, DB_FORM, { settings: Settings.isolated({ "ask.timeout": 0, "ask.notify": "off" }) });
 		await ask({ formDialog }, DB_FORM, { settings });
 		await ask({ formDialog }, DB_FORM, {
 			settings,
 			getPlanModeState: () => ({ enabled: true, planFilePath: "/tmp/plan.md" }),
 		});
 
-		expect(timeouts).toEqual([undefined, 30_000, undefined]);
+		expect(timeouts).toEqual([120_000, undefined, 30_000, undefined]);
 	});
 
 	it("reports a timed-out submission as the form's current values", async () => {
