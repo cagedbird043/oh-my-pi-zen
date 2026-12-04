@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `ask` 默认等待 120 秒；无人应答时提交表单当前值并继续。设置 `ask.timeout: 0` 可关闭超时。
+  `ask` now submits the current form values after 120 seconds without an answer and continues. Set `ask.timeout: 0` to disable the deadline.
+
 ## [19.4.3-zen.1] - 2026-12-04
 
 ### Changed

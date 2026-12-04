@@ -26,11 +26,11 @@ async function drainMicrotasks(): Promise<void> {
 	await Promise.resolve();
 }
 
-function createAskTool(): AskTool {
+function createAskTool(askTimeout: number | undefined): AskTool {
 	return new AskTool({
 		hasUI: true,
 		settings: Settings.isolated({
-			"ask.timeout": 0.01,
+			...(askTimeout === undefined ? {} : { "ask.timeout": askTimeout }),
 			"ask.notify": "off",
 			"speech.enabled": false,
 		}),
@@ -48,9 +48,9 @@ function selectContext(select: AskSelect, extra: Record<string, unknown> = {}) {
 	return { context, abort };
 }
 
-function runAsk(html: string, context: AgentToolContext) {
+function runAsk(html: string, context: AgentToolContext, askTimeout: number | undefined) {
 	const outcome: { result?: AskExecutionResult; rejection?: unknown } = {};
-	void createAskTool()
+	void createAskTool(askTimeout)
 		.execute("ask-timeout", { html }, undefined, undefined, context)
 		.then(
 			value => {
@@ -71,7 +71,7 @@ describe("AskTool timeout", () => {
 
 	beforeEach(() => vi.useFakeTimers());
 
-	it.each(["automatic", "reset", "queued"] as const)("submits the fallback from a %s countdown", async mode => {
+	it.each(["automatic", "reset", "queued"] as const)("submits the fallback from the %s countdown", async mode => {
 		let controls: ExtensionUIDialogOptions | undefined;
 		const { context, abort } = selectContext(
 			(_title, _options, options) => {
@@ -81,9 +81,11 @@ describe("AskTool timeout", () => {
 			},
 			{ timeoutStartsOnPresentation: mode === "queued" },
 		);
-		const outcome = runAsk(DB_FORM, context);
+		const outcome = runAsk(DB_FORM, context, mode === "automatic" ? undefined : 0.01);
 		await drainMicrotasks();
-		if (mode === "reset") {
+		if (mode === "automatic") {
+			vi.advanceTimersByTime(119_999);
+		} else if (mode === "reset") {
 			vi.advanceTimersByTime(9);
 			controls?.onTimeoutReset?.();
 			vi.advanceTimersByTime(9);
@@ -92,13 +94,18 @@ describe("AskTool timeout", () => {
 		}
 		await drainMicrotasks();
 		expect(outcome.result).toBeUndefined();
+		expect(outcome.rejection).toBeUndefined();
 		if (mode === "queued") controls?.onTimeoutStart?.();
-		vi.advanceTimersByTime(mode === "reset" ? 1 : 10);
+		vi.advanceTimersByTime(mode === "queued" ? 10 : 1);
 		await drainMicrotasks();
 		expect(outcome.rejection).toBeUndefined();
 		expect(outcome.result?.details).toMatchObject({
 			answers: [{ name: "db", question: "Which database?", answer: "Postgres" }],
 			timedOut: true,
+		});
+		expect(outcome.result?.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining('"db": "postgres"'),
 		});
 		expect(abort).not.toHaveBeenCalled();
 	});
@@ -113,7 +120,7 @@ describe("AskTool timeout", () => {
 		const tail = `<p>Which auth?</p>
   <label><input type="radio" name="auth" value="jwt" checked> JWT</label>
   <label>Notes <textarea name="notes">none</textarea></label>`;
-		const outcome = runAsk(DB_FORM.replace("</form>", `${tail}</form>`), context);
+		const outcome = runAsk(DB_FORM.replace("</form>", `${tail}</form>`), context, 0.01);
 
 		await drainMicrotasks();
 		await drainMicrotasks();
