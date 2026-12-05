@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [19.4.3-zen.3] - 2026-12-05
+
+### Fixed
+
+- 子代理遇到临时断线会续跑：保留已收到的工具结果，告知子代理哪些调用未执行、哪些结果未知，不会自动重跑中断的工具。
+  Subagents recover from transient disconnects, keeping completed tool results and reporting skipped or unknown outcomes without automatically re-running interrupted tools.
+
 ## [19.4.3-zen.2] - 2026-12-05
 
 ### Changed
