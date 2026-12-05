@@ -30,6 +30,7 @@ import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/ex
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { AGENT_KILL_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -59,6 +60,8 @@ const RATE_LIMIT_ERROR =
 const QUOTA_ERROR = "429 quota exceeded for this account";
 const CODEX_BODY_READ_ERROR =
 	"Anthropic stream error (api_error): Transport error reading Codex response body: error decoding response body";
+const NATIVE_STREAM_READ_ERROR = "pi-native stream read error: stream closed before a terminal response event";
+const ANTHROPIC_TRUNCATED_STREAM_ERROR = "Anthropic stream envelope error: stream ended before message_stop";
 const CYBER_POLICY_ERROR =
 	"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
 const CYBER_POLICY_FAILURE: MockResponse = {
@@ -95,13 +98,13 @@ type Block = TextContent | ThinkingContent | ToolCall;
 
 /**
  * A stream emitting `blocks` (indexes in `open` get no `*_end` event), then a terminal error carrying `end`,
- * or `done` when `end` is omitted. `before` runs ahead of the first event.
+ * or `done` when `end` is omitted. `before` and `beforeEnd` can gate the start and end.
  */
 function scriptedStream(
 	model: Model,
 	blocks: readonly Block[],
 	end?: Partial<AssistantMessage>,
-	options: { open?: readonly number[]; before?: () => unknown } = {},
+	options: { open?: readonly number[]; before?: () => unknown; beforeEnd?: () => unknown } = {},
 ): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(async () => {
@@ -134,6 +137,7 @@ function scriptedStream(
 				if (closed) stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial });
 			}
 		}
+		if (options.beforeEnd) await options.beforeEnd();
 		if (!end) {
 			stream.push({ type: "done", reason: "stop", message: partial });
 			return;
@@ -1483,6 +1487,163 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "Recovered after transport error" });
 	});
 
+	describe("subagent interrupted tool turns", () => {
+		function trackedWrites() {
+			const executedIds: string[] = [];
+			const tool: AgentTool = {
+				name: "write",
+				label: "Count writes",
+				description: "Records invocations without writing files",
+				parameters: type({ path: "string", content: "string" }),
+				execute: async id => {
+					executedIds.push(id);
+					return { content: [{ type: "text", text: "Counted write" }] };
+				},
+			};
+			const call = (id: string): ToolCall => ({
+				type: "toolCall",
+				id,
+				name: tool.name,
+				arguments: { path: "doc/report.md", content: id },
+			});
+			return { tool, call, executedIds };
+		}
+
+		function resultsFor(context: Context | undefined, call: ToolCall) {
+			return context?.messages.filter(
+				(message): message is ToolResultMessage => message.role === "toolResult" && message.toolCallId === call.id,
+			);
+		}
+
+		const unexecutedError = () =>
+			expect.objectContaining({ isError: true, details: expect.objectContaining({ executed: false }) });
+
+		it.each([
+			["a native stream read failure", NATIVE_STREAM_READ_ERROR, "error"],
+			["an Anthropic envelope truncation", ANTHROPIC_TRUNCATED_STREAM_ERROR, "error"],
+			["a native stream read failure reported as aborted", NATIVE_STREAM_READ_ERROR, "aborted"],
+		] as const)("resumes after %s without running the old call", async (_name, errorMessage, stopReason) => {
+			const { tool, call, executedIds } = trackedWrites();
+			const original = call("original-write");
+			const fresh = call("fresh-write");
+			const { session, contexts } = await run({
+				session: { agentKind: "sub" },
+				settings: { ...TRANSIENT, "retry.modelFallback": false },
+				tools: [tool],
+				replies: ({ model, n }) => {
+					if (n === 1) return scriptedStream(model, [original], { errorMessage, stopReason });
+					if (n === 2) return { content: [fresh] };
+					return { content: ["Recovered after tool stream interruption"] };
+				},
+			});
+
+			expect(contexts).toHaveLength(3);
+			expect(resultsFor(contexts[1], original)).toEqual([unexecutedError()]);
+			expect(executedIds).toEqual([fresh.id]);
+			expect(resultsFor(contexts[2], fresh)).toEqual([expect.objectContaining({ isError: false })]);
+			expect(lastAssistant(session)).toMatchObject({
+				stopReason: "stop",
+				content: [{ type: "text", text: "Recovered after tool stream interruption" }],
+			});
+		});
+
+		it.each([
+			["preserves a buffered provider-managed result", true],
+			["reports a missing provider-managed result as unknown", false],
+		] as const)("%s after a bare socket close in a mixed tool turn", async (_name, hasResult) => {
+			const { tool, call, executedIds } = trackedWrites();
+			const providerCall = call("cursor-provider-write");
+			// Cursor can return a real result even when it did not mark the block.
+			if (!hasResult) Object.assign(providerCall, { [kCursorExecResolved]: true });
+			const localCall = call("local-write");
+			const providerResult: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: providerCall.id,
+				toolName: providerCall.name,
+				content: [{ type: "text", text: "Provider already wrote the report" }],
+				isError: false,
+				timestamp: Date.now(),
+			};
+			const { session, contexts } = await run({
+				model: createMockModel({ id: "composer-2.5", provider: "cursor" }),
+				session: { agentKind: "sub" },
+				settings: { ...TRANSIENT, "retry.modelFallback": false },
+				tools: [tool],
+				replies: ({ model, n, options }) => {
+					if (n !== 1) return { content: ["Recovered from mixed tool turn"] };
+					return scriptedStream(
+						model,
+						[providerCall, localCall],
+						{ errorMessage: "Socket is closed" },
+						{
+							before: hasResult ? () => options?.cursorOnToolResult?.(providerResult) : undefined,
+						},
+					);
+				},
+			});
+
+			expect(contexts).toHaveLength(2);
+			expect(resultsFor(contexts[1], localCall)).toEqual([unexecutedError()]);
+			const results = resultsFor(contexts[1], providerCall);
+			if (hasResult) {
+				expect(results).toEqual([expect.objectContaining({ isError: false, content: providerResult.content })]);
+			} else {
+				expect(results).toEqual([
+					expect.objectContaining({
+						isError: true,
+						content: [{ type: "text", text: expect.stringMatching(/\bunknown\b/i) }],
+					}),
+				]);
+				expect((results?.[0]?.details as { executed?: boolean } | undefined)?.executed).not.toBe(false);
+			}
+			expect(executedIds).toEqual([]);
+			expect(lastAssistant(session)).toMatchObject({
+				stopReason: "stop",
+				content: [{ type: "text", text: "Recovered from mixed tool turn" }],
+			});
+		});
+
+		it("does not retry or execute a pending tool call when the parent cancels the subagent", async () => {
+			const { tool, call, executedIds } = trackedWrites();
+			const original = call("pending-write");
+			const toolCallEnded = Promise.withResolvers<void>();
+			const finishStream = Promise.withResolvers<void>();
+			const { session, requested, events } = retrySession({
+				session: { agentKind: "sub" },
+				settings: { ...TRANSIENT, "retry.modelFallback": false },
+				tools: [tool],
+				replies: ({ model, n }) =>
+					n === 1
+						? scriptedStream(
+								model,
+								[original],
+								{ stopReason: "aborted", errorMessage: "Request was aborted" },
+								{ beforeEnd: () => finishStream.promise },
+							)
+						: { content: ["Unexpected continuation after cancellation"] },
+			});
+			const unsubscribe = session.subscribe(event => {
+				if (
+					event.type === "message_update" &&
+					event.assistantMessageEvent.type === "toolcall_end" &&
+					event.assistantMessageEvent.toolCall.id === original.id
+				) {
+					toolCallEnded.resolve();
+				}
+			});
+			const done = turn(session);
+			await toolCallEnded.promise;
+			const aborted = session.abort({ reason: AGENT_KILL_LABEL });
+			finishStream.resolve();
+			await Promise.all([aborted, done]);
+			unsubscribe();
+
+			expect(requested).toHaveLength(1);
+			expect(executedIds).toEqual([]);
+			expect(events("auto_retry_start")).toEqual([]);
+		});
+	});
+
 	const STALL = "Provider stream stalled while waiting for the next event";
 	const mcpCall = (id: string): ToolCall => ({
 		type: "toolCall",
@@ -1506,7 +1667,7 @@ describe("AgentSession retry delay cap", () => {
 		},
 		{
 			name: "pi-native premature close after a synthetic unexecuted tool result",
-			error: "pi-native stream read error: stream closed before a terminal response event",
+			error: NATIVE_STREAM_READ_ERROR,
 		},
 		{
 			name: "Codex premature close after a synthetic unexecuted tool result",
@@ -1590,7 +1751,7 @@ describe("AgentSession retry delay cap", () => {
 	it.each([
 		["verbose socket close", "The socket connection was closed unexpectedly"],
 		["bare socket close", "Socket is closed"],
-		["pi-native premature close", "pi-native stream read error: stream closed before a terminal response event"],
+		["pi-native premature close", NATIVE_STREAM_READ_ERROR],
 		["gateway 500", "auth-gateway 500: <none>"],
 		["gateway 524", "auth-gateway 524: <none>"],
 	])("retries a transient %s after partial text and thinking", async (_label, errorMessage) => {
@@ -1639,7 +1800,7 @@ describe("AgentSession retry delay cap", () => {
 						? scriptedStream(
 								model,
 								[{ type: "text", text: "I'll systematically investigate the codebase" }],
-								{ errorMessage: "Anthropic stream envelope error: stream ended before message_stop" },
+								{ errorMessage: ANTHROPIC_TRUNCATED_STREAM_ERROR },
 								{ open: [0] },
 							)
 						: { content: ["recovered after envelope retry"] },
