@@ -59,6 +59,7 @@ import {
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { createUnknownToolOutcomeResultMessage } from "./interrupted-tool-result";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
 import { type AgentRunCoverage, type AgentRunSummary, ToolCallBlockedError } from "./run-collector";
@@ -1707,16 +1708,18 @@ async function runLoopBody(
 				directiveResolvedForTurn = false;
 
 				if (message.stopReason === "error" || message.stopReason === "aborted") {
-					// Create placeholder tool results for any tool calls in the aborted message
-					// This maintains the tool_use/tool_result pairing that the API requires
-					type ToolCallContent = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
-					// Cursor exec-resolved blocks already have their toolResult buffered
-					// for out-of-band emission; a placeholder aborted result here would
-					// pair a duplicate to the same toolCallId (issue #4348 codex review).
-					const toolCalls = message.content.filter(
-						(c): c is ToolCallContent =>
-							c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
-					);
+					const skipInterruptedCalls = config.skipInterruptedToolCalls === true;
+					const recoverInterruptedTurn = skipInterruptedCalls && !signal?.aborted;
+					// Cursor results are already committed immediately after this assistant
+					// message, even when the matching call lacks the exec-resolved marker.
+					let pairedToolCallIds: Set<string> | undefined;
+					if (skipInterruptedCalls) {
+						for (let i = currentContext.messages.length - 1; i >= 0; i--) {
+							const entry = currentContext.messages[i];
+							if (entry === message) break;
+							if (entry.role === "toolResult") (pairedToolCallIds ??= new Set()).add(entry.toolCallId);
+						}
+					}
 					// Provider-built aborted messages (stream error events) carry no
 					// per-tool labels; derive them from a tool-scoped abort signal so
 					// only the matching call is blamed and siblings stay neutral.
@@ -1725,18 +1728,30 @@ async function runLoopBody(
 						message.toolCallAbortMessages ??
 						(scopedAbort ? buildToolCallAbortMessages(message, scopedAbort) : undefined);
 					const toolResults: ToolResultMessage[] = [];
-					for (const toolCall of toolCalls) {
-						const errorMessage = toolCallAbortMessages?.[toolCall.id] ?? message.errorMessage;
-						const result = createAbortedToolResult(
-							toolCall,
-							stream,
-							message.stopReason,
-							errorMessage,
-							config.transformToolResult,
-						);
+					for (const toolCall of message.content) {
+						if (toolCall.type !== "toolCall" || pairedToolCallIds?.has(toolCall.id)) continue;
+						const cursorManaged = (toolCall as CursorExecResolvedCarrier)[kCursorExecResolved] === true;
+						if (cursorManaged && !recoverInterruptedTurn) continue;
+						const result = cursorManaged
+							? emitErrorToolResult(
+									toolCall,
+									stream,
+									createUnknownToolOutcomeResultMessage(toolCall),
+									config.transformToolResult,
+								)
+							: createAbortedToolResult(
+									toolCall,
+									stream,
+									recoverInterruptedTurn && message.stopReason === "aborted"
+										? "stream_aborted"
+										: message.stopReason,
+									toolCallAbortMessages?.[toolCall.id] ?? message.errorMessage,
+									config.transformToolResult,
+								);
 						currentContext.messages.push(result);
 						newMessages.push(result);
 						toolResults.push(result);
+						if (cursorManaged) continue;
 						// The placeholder result above keeps the API's tool_use/tool_result
 						// pairing intact, but no execute_tool span is started for these
 						// calls. Mirror the run-collector entry directly so the run
@@ -2475,6 +2490,31 @@ async function streamAssistantResponse(
 			// without a paired event (Cursor's silent edit-block merge).
 			const openBlocks = new Set<number>();
 			const completedToolCallIds = new Set<string>();
+			const finalizeToolTurn = (result: AssistantMessage): AssistantMessage => {
+				const streamedContent = turnSnapshot?.content;
+				// A watchdog timeout may return an empty error after visible output.
+				// Keep that snapshot for recovery, never promote its calls to dispatch.
+				const timedOutAfterOutput =
+					result.stopReason === "error" &&
+					result.content.length === 0 &&
+					AIError.is(result.errorId, AIError.Flag.Timeout) &&
+					streamedContent !== undefined &&
+					streamedContent.length > 0;
+				const output = timedOutAfterOutput ? { ...result, content: streamedContent } : result;
+				if (config.skipInterruptedToolCalls) {
+					return retainCompletedToolCalls(
+						output,
+						completedToolCallIds,
+						signal?.aborted
+							? undefined
+							: call =>
+									(call as CursorExecResolvedCarrier)[kCursorExecResolved] === true ||
+									cursorToolResults.some(({ result }) => result.toolCallId === call.id),
+					);
+				}
+				const completed = retainCompletedToolCalls(output, completedToolCallIds);
+				return timedOutAfterOutput ? completed : recoverTransientErrorToolTurn(completed, context.tools ?? []);
+			};
 			const argStreams = new Map<number, { id: string; stream: AgentToolArgStream }>();
 			const cancelArgStreams = (): void => {
 				for (const { id, stream: argStream } of argStreams.values()) {
@@ -2554,22 +2594,7 @@ async function streamAssistantResponse(
 
 					const event = next.value;
 					if (event.type === "done" || event.type === "error") {
-						const result = await response.result();
-						const streamedContent = turnSnapshot?.content;
-						// The shared watchdog can finish with an empty error after the UI
-						// received output. Preserve the last snapshot so recovery sees it.
-						const timedOutAfterOutput =
-							result.stopReason === "error" &&
-							result.content.length === 0 &&
-							AIError.is(result.errorId, AIError.Flag.Timeout) &&
-							streamedContent !== undefined &&
-							streamedContent.length > 0;
-						let finalMessage = timedOutAfterOutput
-							? retainCompletedToolCalls({ ...result, content: streamedContent }, completedToolCallIds)
-							: recoverTransientErrorToolTurn(
-									retainCompletedToolCalls(result, completedToolCallIds),
-									context.tools ?? [],
-								);
+						let finalMessage = finalizeToolTurn(await response.result());
 						if (harmonyMitigationEnabled) {
 							const detection = detectHarmonyLeakInAssistantMessage(finalMessage);
 							if (detection) {
@@ -2832,10 +2857,7 @@ async function streamAssistantResponse(
 			}
 
 			try {
-				let trailing = recoverTransientErrorToolTurn(
-					retainCompletedToolCalls(await response.result(), completedToolCallIds),
-					context.tools ?? [],
-				);
+				let trailing = finalizeToolTurn(await response.result());
 				if (harmonyMitigationEnabled) {
 					const detection = detectHarmonyLeakInAssistantMessage(trailing);
 					if (detection) {
@@ -2913,12 +2935,13 @@ async function streamAssistantResponse(
 function retainCompletedToolCalls(
 	message: AssistantMessage,
 	completedToolCallIds: ReadonlySet<string>,
+	keepProviderManagedCall?: (call: AssistantToolCallBlock) => boolean,
 ): AssistantMessage {
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return message;
 	let droppedIncompleteToolCall = false;
 	const content = message.content.filter(block => {
 		if (block.type !== "toolCall") return true;
-		const keep = completedToolCallIds.has(block.id);
+		const keep = completedToolCallIds.has(block.id) || keepProviderManagedCall?.(block);
 		if (!keep) droppedIncompleteToolCall = true;
 		return keep;
 	});
@@ -4275,15 +4298,25 @@ export function createSyntheticToolResultMessage(
 	reason: "aborted" | "error" | "skipped" | "length",
 	errorMessage?: string,
 ): ToolResultMessage<SyntheticToolResultDetails> {
+	return createUnexecutedToolResultMessage(toolCall, reason, errorMessage);
+}
+
+function createUnexecutedToolResultMessage(
+	toolCall: AssistantToolCallBlock,
+	reason: "aborted" | "error" | "skipped" | "length" | "stream_aborted",
+	errorMessage?: string,
+): ToolResultMessage<SyntheticToolResultDetails> {
 	const message =
-		reason === "aborted"
-			? "Tool execution was aborted"
-			: reason === "length"
-				? "Tool call was not executed because the assistant hit its output token limit (stop_reason: length) before the arguments could complete; the recorded arguments are truncated and unsafe to run. Do NOT retry by re-emitting the same large payload — split the work into several smaller tool calls (e.g. for `write`/`edit`, write the first chunk then append the rest with subsequent `edit` insert ops, or break the file into multiple `write` targets)"
-				: reason === "skipped"
-					? "Tool call was not executed because the assistant ended its turn"
-					: "Tool call was not executed because the provider stream ended with an error before the tool could run";
-	const details = syntheticDetailsFor(reason, errorMessage);
+		reason === "stream_aborted"
+			? "Tool call was not executed because the provider stream was interrupted before the tool could run"
+			: reason === "aborted"
+				? "Tool execution was aborted"
+				: reason === "length"
+					? "Tool call was not executed because the assistant hit its output token limit (stop_reason: length) before the arguments could complete; the recorded arguments are truncated and unsafe to run. Do NOT retry by re-emitting the same large payload — split the work into several smaller tool calls (e.g. for `write`/`edit`, write the first chunk then append the rest with subsequent `edit` insert ops, or break the file into multiple `write` targets)"
+					: reason === "skipped"
+						? "Tool call was not executed because the assistant ended its turn"
+						: "Tool call was not executed because the provider stream ended with an error before the tool could run";
+	const details = syntheticDetailsFor(reason === "stream_aborted" ? "aborted" : reason, errorMessage);
 	return {
 		role: "toolResult",
 		toolCallId: toolCall.id,
@@ -4302,14 +4335,25 @@ export function createSyntheticToolResultMessage(
 function createAbortedToolResult(
 	toolCall: Extract<AssistantMessage["content"][number], { type: "toolCall" }>,
 	stream: EventStream<AgentEvent, AgentMessage[]>,
-	reason: "aborted" | "error" | "skipped" | "length",
+	reason: "aborted" | "error" | "skipped" | "length" | "stream_aborted",
 	errorMessage?: string,
 	transformResult?: AgentLoopConfig["transformToolResult"],
 ): ToolResultMessage {
-	const toolResultMessage = transformToolResultMessage(
-		createSyntheticToolResultMessage(toolCall, reason, errorMessage),
+	return emitErrorToolResult(
+		toolCall,
+		stream,
+		createUnexecutedToolResultMessage(toolCall, reason, errorMessage),
 		transformResult,
 	);
+}
+
+function emitErrorToolResult(
+	toolCall: AssistantToolCallBlock,
+	stream: EventStream<AgentEvent, AgentMessage[]>,
+	message: ToolResultMessage,
+	transformResult?: AgentLoopConfig["transformToolResult"],
+): ToolResultMessage {
+	const toolResultMessage = transformToolResultMessage(message, transformResult);
 	const result = { content: toolResultMessage.content, details: toolResultMessage.details };
 
 	stream.push({

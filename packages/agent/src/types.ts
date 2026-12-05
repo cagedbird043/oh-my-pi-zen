@@ -299,6 +299,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	interruptMode?: "immediate" | "wait";
 
+	/** Do not dispatch calls from an interrupted provider turn. Defaults to false. */
+	skipInterruptedToolCalls?: boolean;
+
 	/**
 	 * Optional session identifier forwarded to LLM providers.
 	 * Used by providers that support session-based caching (e.g., OpenAI Codex).

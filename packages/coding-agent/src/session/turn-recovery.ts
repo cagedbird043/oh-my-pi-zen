@@ -1885,18 +1885,22 @@ export class TurnRecovery {
 	 * assistant/tool-result pair stays in context so continuation cannot replay
 	 * completed side effects; synthetic results tell the next turn that an
 	 * unexecuted call must be reissued.
+	 * Subagents also resume read errors that would otherwise bypass this path.
 	 */
-	classifyResolvedInterruptedToolTurn(message: AssistantMessage): "reasonless-abort" | "stream-stall" | undefined {
+	classifyResolvedInterruptedToolTurn(
+		message: AssistantMessage,
+		resumeAfterReadError = false,
+	): "reasonless-abort" | "stream-stall" | undefined {
+		if (this.#host.abortInProgress() || this.#host.isDisposed() || this.#host.streamingEditAbortTriggered()) {
+			return undefined;
+		}
 		const id = this.#classifyRetryMessage(message);
 		const genericAbort =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage);
 		const reasonlessAbort =
 			(message.stopReason === "aborted" || message.stopReason === "error") &&
-			!this.#host.abortInProgress() &&
-			!this.#host.isDisposed() &&
-			!this.#host.streamingEditAbortTriggered() &&
 			((message.stopReason === "aborted" && AIError.is(id, AIError.Flag.Abort)) || genericAbort);
-		if (!reasonlessAbort && !this.#isMidStreamTransportFailure(message, id)) return undefined;
+		if (!reasonlessAbort && !this.#isMidStreamTransportFailure(message, id, resumeAfterReadError)) return undefined;
 		if (reasonlessAbort && genericAbort) message.errorId = AIError.create(AIError.Flag.Abort);
 
 		// Idle stall and HTTP/2 RST both close the Cursor Connect stream:
@@ -1935,19 +1939,29 @@ export class TurnRecovery {
 	 * Resets and closes are ignored while a deliberate abort, disposal, or
 	 * streaming-edit abort owns the stream.
 	 */
-	#isMidStreamTransportFailure(message: AssistantMessage, id: number): boolean {
-		if (message.stopReason !== "error" || !AIError.retriable(id)) return false;
-		const errorMessage = message.errorMessage ?? "";
-		if (STREAM_STALL_ERROR_RE.test(errorMessage)) return true;
-		if (this.#host.abortInProgress() || this.#host.isDisposed() || this.#host.streamingEditAbortTriggered()) {
+	#isMidStreamTransportFailure(message: AssistantMessage, id: number, resumeAfterReadError = false): boolean {
+		if (
+			(message.stopReason !== "error" && !(resumeAfterReadError && message.stopReason === "aborted")) ||
+			!AIError.retriable(id) ||
+			this.#host.abortInProgress() ||
+			this.#host.isDisposed() ||
+			this.#host.streamingEditAbortTriggered()
+		) {
 			return false;
 		}
+		const errorMessage = message.errorMessage ?? "";
 		return (
+			STREAM_STALL_ERROR_RE.test(errorMessage) ||
 			AIError.isStreamEnvelopeTruncationText(errorMessage) ||
 			HTTP2_STREAM_RESET_ERROR_RE.test(errorMessage) ||
 			AIError.PYTHON_HTTP2_STREAM_RESET_PATTERN.test(errorMessage) ||
 			AIError.PYTHON_HTTP_INCOMPLETE_CHUNK_PATTERN.test(errorMessage) ||
-			PREMATURE_STREAM_CLOSE_ERROR_RE.test(errorMessage)
+			PREMATURE_STREAM_CLOSE_ERROR_RE.test(errorMessage) ||
+			(resumeAfterReadError &&
+				(isUnexpectedSocketCloseMessage(errorMessage) ||
+					AIError.isStreamReadErrorText(errorMessage) ||
+					AIError.isTransientStreamDropError(errorMessage) ||
+					AIError.isTransientStreamParseError(errorMessage)))
 		);
 	}
 	/**
