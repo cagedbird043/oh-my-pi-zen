@@ -27,6 +27,7 @@ import {
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
+import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Laps, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -44,6 +45,7 @@ import {
 	steeringQueueState,
 	unpairedToolCallTail,
 } from "./agent-loop";
+import { createUnknownToolOutcomeResultMessage } from "./interrupted-tool-result";
 import { agentPauseGate } from "./pause";
 import lateToolResultPrompt from "./prompts/late-tool-result.md" with { type: "text" };
 import { filterProviderReplayMessages } from "./replay-policy";
@@ -462,6 +464,7 @@ export class Agent {
 	#steeringMode: "all" | "one-at-a-time";
 	#followUpMode: "all" | "one-at-a-time";
 	#interruptMode: "immediate" | "wait";
+	#skipInterruptedToolCalls = false;
 	#sessionId?: string;
 	#deadline?: number;
 	#promptCacheKey?: string;
@@ -1572,6 +1575,10 @@ export class Agent {
 		return this.#interruptMode;
 	}
 
+	setSkipInterruptedToolCalls(skip: boolean): void {
+		this.#skipInterruptedToolCalls = skip;
+	}
+
 	setTools(t: AgentTool<any>[]) {
 		this.#state.tools = t;
 	}
@@ -2297,6 +2304,7 @@ export class Agent {
 			reasoning,
 			serviceTier: this.#serviceTier,
 			interruptMode: this.#interruptMode,
+			skipInterruptedToolCalls: this.#skipInterruptedToolCalls,
 			detachSignal: detachController.signal,
 			sessionId: this.#sessionId,
 			deadline: this.#deadline,
@@ -2579,7 +2587,10 @@ export class Agent {
 					? {
 							...assistantPartial,
 							content: assistantPartial.content.filter(
-								block => block.type !== "toolCall" || retainedToolCallIds.has(block.id),
+								block =>
+									block.type !== "toolCall" ||
+									retainedToolCallIds.has(block.id) ||
+									(config.skipInterruptedToolCalls === true && isCursorExecResolved(block)),
 							),
 							stopReason: "error",
 							errorMessage,
@@ -2630,7 +2641,9 @@ export class Agent {
 					if (block.type !== "toolCall") continue;
 					if (bufferedCursorToolCallIds.has(block.id)) continue;
 					const toolResult = transformToolResultMessage(
-						createSyntheticToolResultMessage(block, "error", errorMessage),
+						config.skipInterruptedToolCalls && isCursorExecResolved(block)
+							? createUnknownToolOutcomeResultMessage(block)
+							: createSyntheticToolResultMessage(block, "error", errorMessage),
 						this.#transformToolResult,
 					);
 					this.#emit({
