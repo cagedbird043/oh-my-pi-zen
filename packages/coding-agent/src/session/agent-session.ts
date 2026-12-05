@@ -3215,6 +3215,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#agentId = config.agentId;
 		this.#agentRegistry = config.agentRegistry;
 		this.#agentKind = config.agentKind ?? "main";
+		this.agent.setSkipInterruptedToolCalls(this.#agentKind === "sub");
 		// A subagent's streamed text reaches no output sink until the run settles
 		// (the parent sees only the yield), so a failed turn's partial prose is
 		// replay-safe and transient provider errors after it stay retryable —
@@ -5967,11 +5968,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return;
 			}
 
-			const resolvedInterruptedToolTurn = this.#recovery.classifyResolvedInterruptedToolTurn(msg);
-			if (this.#recovery.isRetryableReasonlessAbort(msg) || resolvedInterruptedToolTurn === "reasonless-abort") {
+			const resolvedInterruptedToolTurn = this.#recovery.classifyResolvedInterruptedToolTurn(
+				msg,
+				this.#agentKind === "sub",
+			);
+			if (
+				this.#recovery.isRetryableReasonlessAbort(msg) ||
+				resolvedInterruptedToolTurn === "reasonless-abort" ||
+				(msg.stopReason === "aborted" && resolvedInterruptedToolTurn === "stream-stall")
+			) {
 				const didRetry = await this.#recovery.handleRetryableError(
 					msg,
-					resolvedInterruptedToolTurn === "reasonless-abort"
+					resolvedInterruptedToolTurn
 						? { allowModelFallback: false, preserveFailedTurn: true }
 						: { allowModelFallback: false },
 				);
