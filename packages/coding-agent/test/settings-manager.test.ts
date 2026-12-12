@@ -8,12 +8,8 @@ import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Context } from "@oh-my-pi/pi-ai/types";
-import {
-	__physicalTargetSegmentsForTesting,
-	resetSettingsForTest,
-	Settings,
-	type SettingsOptions,
-} from "@oh-my-pi/pi-coding-agent/config/settings";
+import { __physicalTargetSegmentsForTesting } from "@oh-my-pi/pi-utils/write-path";
+import { resetSettingsForTest, Settings, type SettingsOptions } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { bindEffects, lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 
 import * as discovery from "@oh-my-pi/pi-coding-agent/discovery";
