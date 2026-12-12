@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [19.5.1-zen.1] - 2026-12-12
+
+### Changed
+
+- 跟进上游 19.5.1。
+  Updated to upstream 19.5.1.
+
+### Fixed
+
+- Codex 后台刷新客户端版本时保留符号链接。共享记录更新后，新会话能用新版本获取模型列表。
+  Codex client version refreshes now preserve symlinks, so new sessions use the updated shared version for model discovery.
+- 保存 MCP、SSH、模型图标、置顶会话和任务代理缓存时保留用户目录中的文件链接。
+  Saving MCP servers, SSH hosts, model icons, pinned sessions and the task agent cache now preserves symlinks in the user agent directory.
+
 ## [19.4.11-zen.1] - 2026-12-11
 
 ### Changed

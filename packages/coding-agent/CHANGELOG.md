@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Saving MCP servers, SSH hosts, model icons, pinned sessions and the task agent cache preserves symlinks in the user agent directory.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

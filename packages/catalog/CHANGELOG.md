@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Codex model discovery now picks up client version refreshes across sessions that share a symlinked version record.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
