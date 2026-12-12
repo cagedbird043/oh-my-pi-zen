@@ -8,9 +8,10 @@ import * as path from "node:path";
 import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
 import { signal } from "@oh-my-pi/pi-tui/reactive";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
-import { expandTilde, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { expandTilde, isEnoent, logger, stringifyYamlConfig } from "@oh-my-pi/pi-utils";
+import { legacyConfigPath } from "./config-file";
 import { isMap, isScalar, parseDocument } from "yaml";
-import { writeFileAtomically } from "../utils/atomic-file";
+import { prepareConfigWrite, writeFileAtomically } from "../utils/atomic-file";
 import { icoLargestImage } from "../utils/ico";
 import { squareImagePng } from "../utils/image-resize";
 
@@ -293,6 +294,7 @@ export async function saveProviderIcon(
 	choice: ProviderIconChoice,
 ): Promise<void> {
 	const file = path.resolve(configPath);
+	const target = await prepareConfigWrite(file);
 	let value: string | undefined;
 	let picture: { file: string; png: Uint8Array } | undefined;
 	if (choice.kind === "icon") {
@@ -302,11 +304,13 @@ export async function saveProviderIcon(
 		// The hash keeps two ids that sanitize alike (`a/b`, `a_b`) from sharing a file unless the pictures match.
 		const hash = new Bun.CryptoHasher("sha256").update(png).digest("hex").slice(0, 8);
 		value = `${IMPORTED_ICONS_DIR}/${provider.replace(/[^\w.-]+/g, "_")}-${hash}.png`;
-		picture = { file: resolveUserPath(value, path.dirname(file)), png };
+		picture = { file: resolveUserPath(value, path.dirname(target)), png };
+		// Other sessions may read the same YAML through a different directory.
+		if (path.dirname(file) !== path.dirname(target)) value = picture.file;
 	}
 	// The picture first: models.yml never names a file that failed to write.
 	if (picture) await Bun.write(picture.file, picture.png);
-	await writeProviderIconValue(file, provider, value);
+	await updateProviderIconValue(file, target, provider, value);
 	if (picture) {
 		pictures.set(picture.file, registerBlob(picture.png, "image/png"));
 		failed.delete(picture.file);
@@ -324,11 +328,29 @@ export async function writeProviderIconValue(
 	provider: string,
 	value: string | undefined,
 ): Promise<void> {
+	await updateProviderIconValue(configPath, await prepareConfigWrite(configPath), provider, value);
+}
+
+async function updateProviderIconValue(
+	alias: string,
+	configPath: string,
+	provider: string,
+	value: string | undefined,
+): Promise<void> {
 	let source = "";
 	try {
 		source = await Bun.file(configPath).text();
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
+		if (configPath !== alias) {
+			const legacy = await Bun.file(legacyConfigPath(alias))
+				.text()
+				.catch(error => {
+					if (!isEnoent(error)) throw error;
+					return undefined;
+				});
+			if (legacy !== undefined) source = stringifyYamlConfig(Bun.JSONC.parse(legacy));
+		}
 	}
 	const doc = parseDocument(source);
 	const [parseError] = doc.errors;
@@ -345,6 +367,5 @@ export async function writeProviderIconValue(
 		const icons = doc.get("providerIcons");
 		if (isMap(icons) && icons.items.length === 0) doc.delete("providerIcons");
 	}
-	await fs.mkdir(path.dirname(configPath), { recursive: true });
 	await writeFileAtomically(configPath, doc.toString());
 }
