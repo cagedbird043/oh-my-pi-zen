@@ -20,6 +20,7 @@
  */
 import * as fs from "node:fs";
 import { compareVersions, getCodexClientVersionPath, logger } from "@oh-my-pi/pi-utils";
+import { resolveWritePath } from "@oh-my-pi/pi-utils/write-path";
 import { CODEX_CLIENT_VERSION } from "./codex";
 
 const NPM_LATEST_URL = "https://registry.npmjs.org/@openai/codex/latest";
@@ -45,9 +46,9 @@ function isDynamicResolutionDisabled(): boolean {
 	return Boolean(process.env.PI_AI_CODEX_CLIENT_VERSION) || process.env.NODE_ENV === "test";
 }
 
-function readRecord(): VersionRecord | null {
+function readRecord(filePath: string): VersionRecord | null {
 	try {
-		const parsed: unknown = JSON.parse(fs.readFileSync(getCodexClientVersionPath(), "utf-8"));
+		const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf-8"));
 		if (typeof parsed !== "object" || parsed === null) return null;
 		const version = Reflect.get(parsed, "version");
 		const checkedAt = Reflect.get(parsed, "checkedAt");
@@ -58,7 +59,7 @@ function readRecord(): VersionRecord | null {
 	}
 }
 
-async function refreshRecord(): Promise<void> {
+async function refreshRecord(filePath: string): Promise<void> {
 	try {
 		const response = await fetch(NPM_LATEST_URL, {
 			headers: { Accept: "application/json" },
@@ -69,10 +70,15 @@ async function refreshRecord(): Promise<void> {
 		const version = typeof data === "object" && data !== null ? Reflect.get(data, "version") : undefined;
 		if (typeof version !== "string" || !SEMVER_PATTERN.test(version)) return;
 		const record: VersionRecord = { version, checkedAt: Date.now() };
-		const target = getCodexClientVersionPath();
-		const temp = `${target}.${process.pid}.tmp`;
-		await Bun.write(temp, JSON.stringify(record));
-		fs.renameSync(temp, target);
+		const target = await resolveWritePath(filePath);
+		const temp = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
+		try {
+			await Bun.write(temp, JSON.stringify(record));
+			await fs.promises.rename(temp, target);
+		} catch (error) {
+			await fs.promises.rm(temp, { force: true }).catch(() => {});
+			throw error;
+		}
 	} catch (error) {
 		logger.debug("codex client version refresh failed", { error: String(error) });
 	}
@@ -91,11 +97,12 @@ export function getCodexClientVersion(): string {
 		resolvedVersion = CODEX_CLIENT_VERSION;
 		return resolvedVersion;
 	}
-	const record = readRecord();
+	const filePath = getCodexClientVersionPath();
+	const record = readRecord(filePath);
 	resolvedVersion = newerOf(record?.version);
 	if (!refreshStarted && (!record || Date.now() - record.checkedAt > REFRESH_INTERVAL_MS)) {
 		refreshStarted = true;
-		refreshInFlight = refreshRecord();
+		refreshInFlight = refreshRecord(filePath);
 	}
 	return resolvedVersion;
 }
