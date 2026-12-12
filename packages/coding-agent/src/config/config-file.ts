@@ -22,6 +22,11 @@ function migrationKey(jsonPath: string, ymlPath: string): string {
 	return `${jsonPath}\u0000${ymlPath}`;
 }
 
+/** Legacy settings remain readable until a user-managed YAML link has a target. */
+export function legacyConfigPath(yamlPath: string): string {
+	return `${yamlPath.slice(0, -path.extname(yamlPath).length)}.json`;
+}
+
 /**
  * Synchronous JSON → YAML migration kept for callers that still want the
  * eager path (settings init, tests that observe migration completion).
@@ -31,7 +36,8 @@ function migrateJsonToYml(jsonPath: string, ymlPath: string) {
 	const key = migrationKey(jsonPath, ymlPath);
 	if (migratedPaths.has(key)) return;
 	try {
-		if (fs.existsSync(ymlPath)) {
+		// A dangling YAML link is user-managed too. Migration only owns an absent entry.
+		if (fs.lstatSync(ymlPath, { throwIfNoEntry: false })) {
 			migratedPaths.add(key);
 			return;
 		}
@@ -155,10 +161,10 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		this.#basePath = configPath;
 		if (configPath.endsWith(".yml")) {
 			this.#yamlFallbackPath = `${configPath.slice(0, -4)}.yaml`;
-			this.#jsonMigrationPath = `${configPath.slice(0, -4)}.json`;
+			this.#jsonMigrationPath = legacyConfigPath(configPath);
 		} else if (configPath.endsWith(".yaml")) {
 			this.#yamlFallbackPath = null;
-			this.#jsonMigrationPath = `${configPath.slice(0, -5)}.json`;
+			this.#jsonMigrationPath = legacyConfigPath(configPath);
 		} else if (configPath.endsWith(".json") || configPath.endsWith(".jsonc")) {
 			this.#yamlFallbackPath = null;
 			// JSON configs are still supported without migration.
@@ -197,12 +203,19 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		return result;
 	}
 
-	#resolveReadPath(): string {
+	#resolveReadPath(includeLegacy = true): string {
 		if (fs.existsSync(this.#basePath)) {
 			return this.#basePath;
 		}
 		if (this.#yamlFallbackPath && fs.existsSync(this.#yamlFallbackPath)) {
 			return this.#yamlFallbackPath;
+		}
+		if (
+			includeLegacy &&
+			this.#jsonMigrationPath &&
+			fs.lstatSync(this.#basePath, { throwIfNoEntry: false })?.isSymbolicLink()
+		) {
+			return this.#jsonMigrationPath;
 		}
 		return this.#basePath;
 	}
@@ -255,7 +268,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		return result;
 	}
 
-	#parseContent(content: string): LoadResult<T> {
+	#parseContent(content: string, readPath: string): LoadResult<T> {
 		// Findings belong to this parse. They are attached only when it
 		// succeeds and stored on the cached result, so a later reader of the
 		// same load sees them. A file that reports `video` and then fails the
@@ -263,7 +276,6 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		const warnings: string[] = [];
 		try {
 			let parsed: unknown;
-			const readPath = this.#resolveReadPath();
 			if (readPath.endsWith(".json") || readPath.endsWith(".jsonc")) {
 				parsed = JSONC.parse(content);
 			} else if (readPath.endsWith(".yml") || readPath.endsWith(".yaml")) {
@@ -319,8 +331,10 @@ export class ConfigFile<T> implements IConfigFile<T> {
 		this.#ensureMigrated();
 
 		let content: string;
+		let readPath: string;
 		try {
-			content = fs.readFileSync(this.#resolveReadPath(), "utf-8").trim();
+			readPath = this.#resolveReadPath();
+			content = fs.readFileSync(readPath, "utf-8").trim();
 		} catch (error) {
 			if (isEnoent(error)) {
 				return this.#storeCache({ status: "not-found" });
@@ -331,7 +345,7 @@ export class ConfigFile<T> implements IConfigFile<T> {
 				status: "error",
 			});
 		}
-		return this.#parseContent(content);
+		return this.#parseContent(content, readPath);
 	}
 
 	load(): T | null {
@@ -339,7 +353,8 @@ export class ConfigFile<T> implements IConfigFile<T> {
 	}
 
 	path(): string {
-		return this.#resolveReadPath();
+		// Edits target YAML even while a dangling link falls back to legacy JSON.
+		return this.#resolveReadPath(false);
 	}
 
 	invalidate() {
