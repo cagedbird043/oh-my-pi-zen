@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
-import { replaceFileAtomically } from "../utils/atomic-file";
+import { resolveWritePath } from "@oh-my-pi/pi-utils/write-path";
+import { writeFileAtomically } from "../utils/atomic-file";
 import type { SessionInfo } from "./session-listing";
 
 const PINS_FILENAME = "session-pins.json";
@@ -19,8 +19,12 @@ function pinsPath(agentDir: string): string {
  * warning rather than breaking the resume picker.
  */
 export async function loadPinnedSessionIds(agentDir: string = getAgentDir()): Promise<Set<string>> {
+	return readPins(pinsPath(agentDir));
+}
+
+async function readPins(filePath: string): Promise<Set<string>> {
 	try {
-		const pins: unknown = JSON.parse(await fs.readFile(pinsPath(agentDir), "utf-8"));
+		const pins: unknown = JSON.parse(await fs.readFile(filePath, "utf-8"));
 		if (!Array.isArray(pins)) return new Set();
 		return new Set(pins.filter((id): id is string => typeof id === "string"));
 	} catch (err) {
@@ -47,21 +51,14 @@ async function updateSessionPin(
 	next: (pinned: boolean) => boolean,
 	agentDir: string,
 ): Promise<boolean> {
-	const filePath = pinsPath(agentDir);
-	await fs.mkdir(agentDir, { recursive: true });
+	const filePath = await resolveWritePath(pinsPath(agentDir));
+	await fs.mkdir(path.dirname(filePath), { recursive: true });
 	return withFileLock(filePath, async () => {
-		const pinned = await loadPinnedSessionIds(agentDir);
+		const pinned = await readPins(filePath);
 		const wasPinned = pinned.has(sessionId);
 		if (next(wasPinned)) pinned.add(sessionId);
 		else pinned.delete(sessionId);
-		const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-		try {
-			await fs.writeFile(tmpPath, JSON.stringify([...pinned], null, "\t"), { encoding: "utf-8", mode: 0o600 });
-			await replaceFileAtomically(tmpPath, filePath);
-		} catch (error) {
-			await fs.rm(tmpPath, { force: true }).catch(() => {});
-			throw error;
-		}
+		await writeFileAtomically(filePath, JSON.stringify([...pinned], null, "\t"));
 		return wasPinned;
 	});
 }

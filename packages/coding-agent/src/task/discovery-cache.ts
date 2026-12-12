@@ -3,6 +3,7 @@ import { type BigIntStats, constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FrontmatterError, isRecord, logger } from "@oh-my-pi/pi-utils";
+import { resolveWritePath } from "@oh-my-pi/pi-utils/write-path";
 import packageJson from "../../package.json" with { type: "json" };
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { replaceFileAtomically } from "../utils/atomic-file";
@@ -129,15 +130,17 @@ export function createAgentFileCache(cachePath: string | undefined): AgentFileCa
 			if (!cachePath || !previous) return;
 			const prior = await previous;
 			if (!changed && prior.size === entries.size) return;
-			const temporary = `${cachePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+			let temporary: string | undefined;
 			try {
+				const target = await resolveWritePath(cachePath);
+				temporary = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
 				const payload = serialize({ version: CACHE_VERSION, entries }, { binaryType: "nodebuffer" });
-				await fs.mkdir(path.dirname(cachePath), { recursive: true });
+				await fs.mkdir(path.dirname(target), { recursive: true });
 				await fs.writeFile(temporary, payload, { flag: "wx", mode: 0o600 });
-				await replaceFileAtomically(temporary, cachePath);
+				await replaceFileAtomically(temporary, target);
 			} catch (error) {
 				logger.debug("Failed to persist parsed task agents", { error: String(error) });
-				await fs.rm(temporary, { force: true }).catch(() => {});
+				if (temporary) await fs.rm(temporary, { force: true }).catch(() => {});
 			}
 		},
 	};
