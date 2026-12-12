@@ -1,9 +1,19 @@
 import * as fs from "node:fs";
-import { hasFsCode, isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import * as path from "node:path";
+import { getAgentDir, hasFsCode, isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { resolveWritePath } from "@oh-my-pi/pi-utils/write-path";
 
 const RENAME_RETRY_BUDGET_MS = 2_000;
 const RENAME_RETRY_INITIAL_MS = 5;
 const RENAME_RETRY_MAX_MS = 100;
+
+/** User config can be shared across agent dirs. A project-supplied link must not redirect a write. */
+export async function prepareConfigWrite(filePath: string): Promise<string> {
+	const target =
+		path.relative(getAgentDir(), path.dirname(filePath)) === "" ? await resolveWritePath(filePath) : filePath;
+	await fs.promises.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+	return target;
+}
 
 /**
  * Publish a staged sibling file atomically, preserving an existing destination
