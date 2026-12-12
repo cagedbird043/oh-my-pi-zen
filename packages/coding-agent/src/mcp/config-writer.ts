@@ -3,12 +3,11 @@
  *
  * Utilities for reading/writing .omp/mcp.json files at user or project level.
  */
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { invalidate as invalidateFsCache } from "../capability/fs";
+import { prepareConfigWrite, writeFileAtomically } from "../utils/atomic-file";
 
 import { validateServerConfig } from "./config";
 import { MCP_CONFIG_SCHEMA_URL, type MCPConfigFile, type MCPServerConfig } from "./types";
@@ -20,18 +19,12 @@ function withSchema(config: MCPConfigFile): MCPConfigFile {
 	};
 }
 
-/**
- * Serialize a read-modify-write against one config file.
- *
- * Wraps {@link withFileLock} but first ensures the config's parent directory
- * exists, because the lock directory (`${filePath}.lock`) is created with a
- * non-recursive `mkdir` — without this the very first write (before the config
- * file or its parent exists) would fail to acquire the lock with ENOENT.
- */
-function withConfigLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
-	return fs.promises
-		.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
-		.then(() => withFileLock(filePath, fn));
+/** Lock, read and publish through the same physical file, even across different agent directories. */
+async function mutateMCPConfig(filePath: string, edit: (current: MCPConfigFile) => MCPConfigFile): Promise<void> {
+	const target = await prepareConfigWrite(filePath);
+	await withFileLock(target, async () => {
+		await publishMCPConfig(filePath, target, edit(await readMCPConfigFile(target)));
+	});
 }
 
 /**
@@ -57,25 +50,12 @@ export async function readMCPConfigFile(filePath: string): Promise<MCPConfigFile
  * Creates parent directories if they don't exist.
  */
 export async function writeMCPConfigFile(filePath: string, config: MCPConfigFile): Promise<void> {
-	// Ensure parent directory exists
-	const dir = path.dirname(filePath);
-	await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+	await publishMCPConfig(filePath, await prepareConfigWrite(filePath), config);
+}
 
-	// Write to a per-writer temp file, then atomically rename into place. The
-	// temp name is unique (pid + random) so two concurrent writers to the same
-	// config never share one `.tmp` path and rename each other's file out from
-	// under them (which surfaced as ENOENT or a clobbered final file).
-	const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-	const content = JSON.stringify(withSchema(config), null, 2);
-	try {
-		await fs.promises.writeFile(tmpPath, content, { encoding: "utf-8", mode: 0o600 });
-		// Rename to final path (atomic on most systems)
-		await fs.promises.rename(tmpPath, filePath);
-	} catch (error) {
-		await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
-		throw error;
-	}
-	// Invalidate the capability fs cache so subsequent reads see the new content
+async function publishMCPConfig(filePath: string, target: string, config: MCPConfigFile): Promise<void> {
+	await writeFileAtomically(target, JSON.stringify(withSchema(config), null, 2));
+	if (filePath !== target) invalidateFsCache(target);
 	invalidateFsCache(filePath);
 }
 
@@ -135,23 +115,18 @@ async function putMCPServer(filePath: string, name: string, config: MCPServerCon
 		throw new Error(`Invalid server config: ${errors.join("; ")}`);
 	}
 
-	// Serialize the read-modify-write under a per-file lock so a concurrent
-	// mutation cannot overwrite this one (lost update). The lock also guards
-	// against cross-process writers sharing the same config file.
-	await withConfigLock(filePath, async () => {
-		const existing = await readMCPConfigFile(filePath);
+	await mutateMCPConfig(filePath, existing => {
 		if (!replace && existing.mcpServers?.[name]) {
 			throw new Error(`Server "${name}" already exists in ${filePath}`);
 		}
 
-		const updated: MCPConfigFile = {
+		return {
 			...existing,
 			mcpServers: {
 				...existing.mcpServers,
 				[name]: config,
 			},
 		};
-		await writeMCPConfigFile(filePath, updated);
 	});
 }
 
@@ -161,20 +136,16 @@ async function putMCPServer(filePath: string, name: string, config: MCPServerCon
  * @throws Error if server doesn't exist
  */
 export async function removeMCPServer(filePath: string, name: string): Promise<void> {
-	// Serialize the read-modify-write (see addMCPServer).
-	await withConfigLock(filePath, async () => {
-		const existing = await readMCPConfigFile(filePath);
-
+	await mutateMCPConfig(filePath, existing => {
 		if (!existing.mcpServers?.[name]) {
 			throw new Error(`Server "${name}" not found in ${filePath}`);
 		}
 
 		const { [name]: _removed, ...remaining } = existing.mcpServers;
-		const updated: MCPConfigFile = {
+		return {
 			...existing,
 			mcpServers: remaining,
 		};
-		await writeMCPConfigFile(filePath, updated);
 	});
 }
 
@@ -207,9 +178,7 @@ export async function readDisabledServers(filePath: string): Promise<string[]> {
  * Add or remove a server name from the disabled servers list.
  */
 export async function setServerDisabled(filePath: string, name: string, disabled: boolean): Promise<void> {
-	// Serialize the read-modify-write (see addMCPServer).
-	await withConfigLock(filePath, async () => {
-		const config = await readMCPConfigFile(filePath);
+	await mutateMCPConfig(filePath, config => {
 		const current = new Set(config.disabledServers ?? []);
 
 		if (disabled) {
@@ -227,7 +196,7 @@ export async function setServerDisabled(filePath: string, name: string, disabled
 			delete updated.disabledServers;
 		}
 
-		await writeMCPConfigFile(filePath, updated);
+		return updated;
 	});
 }
 
@@ -246,9 +215,7 @@ export async function readEnabledServers(filePath: string): Promise<string[]> {
  * built-in transform's drop, but does NOT override the `disabledServers` denylist.
  */
 export async function setServerForceEnabled(filePath: string, name: string, force: boolean): Promise<void> {
-	// Serialize the read-modify-write (see addMCPServer).
-	await withConfigLock(filePath, async () => {
-		const config = await readMCPConfigFile(filePath);
+	await mutateMCPConfig(filePath, config => {
 		const current = new Set(config.enabledServers ?? []);
 
 		if (force) {
@@ -266,7 +233,7 @@ export async function setServerForceEnabled(filePath: string, name: string, forc
 			delete updated.enabledServers;
 		}
 
-		await writeMCPConfigFile(filePath, updated);
+		return updated;
 	});
 }
 
