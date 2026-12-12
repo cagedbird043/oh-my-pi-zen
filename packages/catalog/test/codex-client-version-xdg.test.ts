@@ -77,9 +77,10 @@ describe("Codex client version cache", () => {
 
 	it.skipIf(!xdgPlatform)("refreshes a stale record into $XDG_CACHE_HOME/omp, not the agent dir", async () => {
 		const recordPath = path.join(process.env.XDG_CACHE_HOME!, "omp", "codex-client-version.json");
+		await Bun.write(recordPath, JSON.stringify({ version: "95.0.0", checkedAt: 0 }));
 		const fetch = stubFetch("98.1.2");
 		try {
-			expect(getCodexClientVersion()).toBe(CODEX_CLIENT_VERSION);
+			expect(getCodexClientVersion()).toBe("95.0.0");
 			await __awaitCodexClientVersionRefreshForTests();
 			expect(await Bun.file(recordPath).json()).toMatchObject({ version: "98.1.2" });
 			expect(await Bun.file(path.join(defaultAgentDir, "codex-client-version.json")).exists()).toBe(false);
@@ -90,4 +91,37 @@ describe("Codex client version cache", () => {
 			fetch.mockRestore();
 		}
 	});
+
+	it.each(["absolute", "relative", "dangling"] as const)(
+		"keeps the %s link and shares a refresh with the next agent directory",
+		async kind => {
+			const file = "codex-client-version.json";
+			const shared = path.join(tempRoot, "shared", file);
+			const first = path.join(tempRoot, "one");
+			const second = path.join(tempRoot, "two");
+			await fs.mkdir(first);
+			await fs.mkdir(second);
+			if (kind !== "dangling") await Bun.write(shared, JSON.stringify({ version: "95.0.0", checkedAt: 0 }));
+			const target = kind === "absolute" ? shared : path.relative(first, shared);
+			await fs.symlink(target, path.join(first, file), "file");
+			await fs.symlink(shared, path.join(second, file), "file");
+			setAgentDir(first);
+			const fetch = stubFetch("98.1.2");
+			try {
+				const initial = kind === "dangling" ? CODEX_CLIENT_VERSION : "95.0.0";
+				expect(getCodexClientVersion()).toBe(initial);
+				await __awaitCodexClientVersionRefreshForTests();
+				expect(await fs.readlink(path.join(first, file))).toBe(target);
+				expect(await Bun.file(shared).json()).toMatchObject({ version: "98.1.2" });
+				expect(getCodexClientVersion()).toBe(initial);
+
+				setAgentDir(second);
+				__resetCodexClientVersionCacheForTests();
+				expect(getCodexClientVersion()).toBe("98.1.2");
+				expect(fetch).toHaveBeenCalledTimes(1);
+			} finally {
+				fetch.mockRestore();
+			}
+		},
+	);
 });
