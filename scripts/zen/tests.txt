@@ -54,3 +54,4 @@ packages/coding-agent/test/ask-timeout.test.ts
 packages/coding-agent/test/tools/ask.test.ts
 packages/coding-agent/test/settings-manager.test.ts
 packages/coding-agent/test/sdk-computer-user-wait.test.ts
+packages/catalog/test/codex-client-version-xdg.test.ts
