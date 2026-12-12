@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [19.6.1-zen.1] - 2026-12-14
+
+### Changed
+
+- 跟进上游 19.6.1。`/modelpreset switch` 设置新会话的默认预设；会话内的预设修改用 `/modelpreset save` 保存。
+  Updated to upstream 19.6.1. `/modelpreset switch` sets the default preset for new sessions; use `/modelpreset save` to save session edits.
+- 多文件 diff 按文件分段显示，等文件名和行类型确定后再写入滚动历史。
+  Multi-file diffs now show separate file sections and enter scrollback once file names and line types are known.
+
+## [19.6.0-zen.1] - 2026-12-14
+
+### Changed
+
+- 跟进上游 19.6.0，支持 `/precise` 模式和兼容模型的 `/effort persistent`。
+  Updated to upstream 19.6.0 with `/precise` mode and `/effort persistent` on supported models.
+
+## [19.5.1-zen.1] - 2026-12-12
+
+### Changed
+
+- 跟进上游 19.5.1。
+  Updated to upstream 19.5.1.
+
+### Fixed
+
+- Codex 后台刷新客户端版本时保留符号链接。共享记录更新后，新会话能用新版本获取模型列表。
+  Codex client version refreshes now preserve symlinks, so new sessions use the updated shared version for model discovery.
+- 保存 MCP、SSH、模型图标、置顶会话和任务代理缓存时保留用户目录中的文件链接。
+  Saving MCP servers, SSH hosts, model icons, pinned sessions and the task agent cache now preserves symlinks in the user agent directory.
+
 ## [19.4.11-zen.1] - 2026-12-11
 
 ### Changed
