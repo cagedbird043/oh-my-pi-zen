@@ -1,15 +1,11 @@
 /**
  * Resolves the {@link Judge} that answers typed judgments through the `judge`
  * model role. The chain is re-resolved at most every {@link CANDIDATE_TTL_MS}
- * so live catalog discovery, role edits, credential changes, and session
- * fallback all take effect without recreating feature consumers, while bulk
- * callers (`judge_batch`) do not re-scan the whole catalog per item.
+ * so live catalog, role and credential changes take effect without recreating
+ * consumers or re-scanning the full catalog for each `judge_batch` item.
  *
- * Every provider attempt is attributed exactly once: native judgment
- * requests by {@link nativeJudge}, prompted chat attempts by the chat
- * backend's `onAttempt`. Each report reaches both {@link JudgeDeps.onUsage}
- * (the session ledger) and one `judgment` telemetry span, so a judgment backed
- * by a chat model is never billed again from its aggregated result.
+ * Each native request reaches {@link JudgeDeps.onUsage} (the session ledger)
+ * and one `judgment` telemetry span.
  */
 import {
 	type AgentTelemetry,
@@ -21,17 +17,14 @@ import {
 	type Answer,
 	type AssistantMessage,
 	type BoxEdges,
-	chatTextBackend,
 	checkBoxQuestions,
 	createNativeJudge,
 	idMap,
 	type ImageContent,
 	isGatewayCredentialsExhausted,
-	isJudgmentApi,
 	judgmentImagesWithin,
 	nativeJudgmentImageBounds,
 	nativeJudgmentSupportsBoxes,
-	nativeJudgmentSupportsImages,
 	type Judge,
 	type JudgeOptions,
 	type JudgmentGatewayRoute,
@@ -41,23 +34,17 @@ import {
 	type NativeJudge,
 	type Question,
 	type Questions,
-	type TextBackend,
-	type TextCompletion,
-	type TextPrompt,
-	TextJudge,
 	TYPESAFE_PROVIDER,
 	tokenUsage,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
-import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { collapsedVariantAliasRevision } from "@oh-my-pi/pi-catalog/compat/collapse";
 import type { JudgmentImageInput } from "@oh-my-pi/pi-catalog/compat/judgment-images";
 import { calculateCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
-import { logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import { normalizeModelContextImages } from "../utils/image-loading";
+import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { type FittedImage, fitImage } from "../utils/image-resize";
 import { cfgNoJudge, cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -73,9 +60,7 @@ import type { Settings } from "../config/settings";
 import type { CostGateApi } from "../session/cost-gate";
 import type { JudgmentRecord, JudgmentRecordAnswer } from "../session/session-entries";
 import { isModelUsageLedger, type ModelUsageLedger } from "../session/model-usage-journal";
-import { getTinyLocalModelSpec } from "../tiny/models";
-import localPromptTemplate from "../prompts/system/judgment-local.md" with { type: "text" };
-import { tinyModelClient } from "../tiny/title-client";
+import { cfgRetryFallbackChains } from "../session/settings";
 import { type JudgmentCache, judgmentStateId, sharedJudgmentCache } from "./cache";
 
 export * from "./cache";
@@ -84,7 +69,7 @@ export * from "./cache";
 export interface JudgmentUsage {
 	/** Why the judgment ran; see {@link JudgeDeps.purpose}. */
 	purpose: string;
-	/** Model role the call resolved through, or `typesafe` for native judgments. */
+	/** Model role the call resolved through. */
 	role: string;
 	api: string;
 	provider: string;
@@ -94,22 +79,21 @@ export interface JudgmentUsage {
 	errorMessage?: string;
 	/** Wall time of the provider request in milliseconds. */
 	duration?: number;
-	/** What a native judge was asked and answered; prompted backends report usage only. */
+	/** What the judge was asked and answered. */
 	judgment?: JudgmentRecord;
 }
 
 export interface JudgeDeps {
 	settings: Settings;
 	registry: ModelRegistry;
-	/** The session's active model, appended when the judge role does not already route to it. */
+	/** The active model's provider scopes judgments when auxiliary requests are restricted. */
 	sessionModel?: Model;
 	sessionId?: string;
-	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	/** Why the judgment runs (`find`, `ttsr`, `judge_batch`, …); labels ledger entries and telemetry spans. */
 	purpose: string;
 	/**
 	 * Receives every billed attempt exactly once — failed ones included, cache
-	 * hits never — and every answered on-device completion with zero usage.
+	 * hits never.
 	 * Wire {@link journalJudgmentUsage} here to bill the session.
 	 */
 	onUsage?: (usage: JudgmentUsage) => void;
@@ -129,19 +113,13 @@ export interface JudgeDeps {
 
 /**
  * One attempt as observed by a backend wrapper, before {@link ChainJudge}
- * stamps its purpose. `questions`/`cachedQuestions` are set by native
- * judgments, which consult the answer cache.
+ * stamps its purpose. `questions` and `cachedQuestions` track cache hits.
  */
 interface JudgmentAttempt extends Omit<JudgmentUsage, "purpose"> {
 	startedAt: number;
 	responseModel?: string;
 	questions?: number;
 	cachedQuestions?: number;
-}
-
-interface PreparedImages {
-	images: ImageContent[];
-	fitted?: FittedImage[];
 }
 
 /**
@@ -158,11 +136,6 @@ export function journalJudgmentUsage(manager: Partial<ModelUsageLedger> | undefi
 		manager.appendModelUsage(usage, { sessionId, parentId: manager.getLeafId() });
 	};
 }
-
-/** One keyword per answer; OpenAI-compatible endpoints reject budgets below 16. */
-const LOCAL_ANSWER_MAX_TOKENS = 16;
-/** On-device reasoning models need room for the keyword after their `<think>` preamble. */
-const LOCAL_REASONING_MAX_TOKENS = 1024;
 
 /**
  * How long a candidate stays skipped after a rejection that may clear on the
@@ -199,13 +172,12 @@ interface RegistryWithRejections extends ModelRegistry {
 		revision: number;
 		pool: Model[];
 		roleChain: RoleChainCandidate[];
-		list: RoleChainCandidate[];
 		expiresAt: number;
 	};
 }
 
 /**
- * The resolved `judge` role chain and its text {@link judgeRoleChain}, reused for {@link CANDIDATE_TTL_MS}
+ * The resolved native `judge` role chain, reused for {@link CANDIDATE_TTL_MS}
  * across judges over the same settings and registry. A settings change (e.g. a new judge role) resolves
  * afresh; registry or credential changes still wait out the TTL, so the live gate {@link hasNativeJudge} can
  * briefly see a different chain after a login or discovery change.
@@ -213,7 +185,7 @@ interface RegistryWithRejections extends ModelRegistry {
 function cachedJudgeRoleChain(
 	settings: Settings,
 	registry: RegistryWithRejections,
-): { pool: Model[]; roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] } {
+): { pool: Model[]; roleChain: RoleChainCandidate[] } {
 	const now = Date.now();
 	const revision = settings.revision;
 	const cached = registry[kRoleChain];
@@ -227,31 +199,10 @@ function cachedJudgeRoleChain(
 		revision,
 		pool,
 		roleChain,
-		list: textJudgeRoleChain(roleChain),
 		expiresAt: now + CANDIDATE_TTL_MS,
 	};
 	registry[kRoleChain] = entry;
 	return entry;
-}
-
-/** Append a compatible session model when no candidate is native and the chain does not already route to it. */
-function withSessionFallback(
-	candidates: RoleChainCandidate[],
-	sessionModel: Model | undefined,
-	requiresImages = false,
-): RoleChainCandidate[] {
-	if (
-		!sessionModel ||
-		candidates.some(candidate => kindOf(candidate) === "native") ||
-		(requiresImages && !supportsImageJudgment(sessionModel))
-	) {
-		return candidates;
-	}
-	const sessionIdentity = formatModelStringWithRouting(sessionModel);
-	if (candidates.some(candidate => formatModelStringWithRouting(candidate.model) === sessionIdentity)) {
-		return candidates;
-	}
-	return [...candidates, { model: sessionModel, explicit: false }];
 }
 
 /** `lead` first as an explicit candidate, then `roleChain` without `lead`'s routed identity. */
@@ -261,58 +212,6 @@ function leadRoleChain(roleChain: RoleChainCandidate[], lead: Model): RoleChainC
 		{ model: lead, explicit: true },
 		...roleChain.filter(candidate => formatModelStringWithRouting(candidate.model) !== identity),
 	];
-}
-
-/** Which backend a judge-role candidate routes to: native System One decisions, on-device keywords, or a chat model. */
-export type JudgeKind = "native" | "local" | "online";
-
-/** Classify a role candidate by model API, never by provider identity. */
-export function kindOf(candidate: RoleChainCandidate): JudgeKind;
-export function kindOf(model: Model): JudgeKind;
-export function kindOf(value: RoleChainCandidate | Model): JudgeKind {
-	const model = "model" in value ? value.model : value;
-	if (isJudgmentApi(model.api)) return "native";
-	if (model.api === "local-inference") return "local";
-	return "online";
-}
-
-/** Whether the model's actual judgment transport sends image input. */
-function supportsImageJudgment(model: Model): boolean {
-	switch (kindOf(model)) {
-		case "native":
-			return nativeJudgmentSupportsImages(model);
-		case "local":
-			return false;
-		case "online":
-			return sendsImageInputOnWire(model);
-	}
-}
-
-/**
- * The `judge` role's candidates in attempt order, drawn from credentialed
- * judge-capable models. From the first native candidate on, only native
- * candidates remain: a prompted model never stands in for a failed native
- * judgment, whose calibrated probabilities it cannot reproduce.
- */
-function textJudgeRoleChain(chain: RoleChainCandidate[]): RoleChainCandidate[] {
-	const firstNative = chain.findIndex(candidate => kindOf(candidate) === "native");
-	if (firstNative < 0) return chain;
-	return chain.filter((candidate, index) => index < firstNative || kindOf(candidate) === "native");
-}
-
-/**
- * Filter candidates that cannot take `images` before applying the native-only tail policy. A native
- * judge gets each image fitted into its bounds ({@link fitNativeImages}), so only its image support and
- * count cap decide; prompted chat models normalize images per model, so their image support alone decides.
- */
-function imageJudgeRoleChain(chain: RoleChainCandidate[], images: readonly ImageContent[]): RoleChainCandidate[] {
-	return textJudgeRoleChain(
-		chain.filter(candidate =>
-			kindOf(candidate) === "native"
-				? nativeTakesImages(candidate.model, images)
-				: supportsImageJudgment(candidate.model),
-		),
-	);
 }
 
 /** Whether native `model` takes `images`: image support within its count cap. Size bounds never decide; {@link fitNativeImages} fits every image into them. */
@@ -432,7 +331,7 @@ function judgeRoleChain(settings: SettingsWithGateChain, registry: ModelRegistry
 		cached.usageOrder = usageOrder;
 		return cached.list;
 	}
-	const list = textJudgeRoleChain(resolveRoleChain("judge", settings, pool));
+	const list = resolveRoleChain("judge", settings, pool);
 	settings[kGateRoleChain] = {
 		registry,
 		settingsRevision,
@@ -456,15 +355,12 @@ function activeRejection(
 }
 
 /**
- * Whether the `judge` role resolves first to a native judgment backend
- * (TypeSafe jev, OpenRouter or OpenAI Decisions, Workers AI Clef) rather than a
- * prompted on-device or chat model. Candidates under an active rejection
- * ({@link nativeJudgeRejection}) are skipped, as a judgment would skip them.
+ * Whether the `judge` role resolves to a native judgment candidate.
+ * Candidates under an active rejection are skipped, as a judgment would skip them.
  * Judge-heavy features gate on it, e.g. the `find` tool under `find.enabled: auto`.
  */
 export function hasNativeJudge(settings: Settings, registry: ModelRegistry, sessionModel?: Model): boolean {
-	const primary = primaryJudgeCandidate(settings, registry, sessionModel);
-	return primary !== undefined && kindOf(primary) === "native";
+	return primaryJudgeCandidate(settings, registry, sessionModel) !== undefined;
 }
 
 /**
@@ -473,7 +369,7 @@ export function hasNativeJudge(settings: Settings, registry: ModelRegistry, sess
  */
 export function judgeAnswersBoxes(settings: Settings, registry: ModelRegistry, sessionModel?: Model): boolean {
 	const primary = primaryJudgeCandidate(settings, registry, sessionModel);
-	return primary !== undefined && kindOf(primary) === "native" && nativeJudgmentSupportsBoxes(primary.model);
+	return primary !== undefined && nativeJudgmentSupportsBoxes(primary.model);
 }
 
 /** The judge role's first candidate that no active rejection skips, as a judgment would try it. */
@@ -503,8 +399,8 @@ export function judgeGateOpen(
 
 /**
  * Why the `judge` role, which routes to a native backend, has no usable candidate left: every candidate
- * is under an active rejection (a native chain gets no session fallback), rendered as `<route> <reason>`
- * for the first native one. Undefined when the chain has no native candidate or any candidate still works.
+ * is under an active rejection, rendered as `<route> <reason>` for the first.
+ * Undefined when the chain has no candidate or any candidate still works.
  */
 export function nativeJudgeRejection(
 	settings: Settings,
@@ -517,9 +413,7 @@ export function nativeJudgeRejection(
 	for (const candidate of allowedJudgeCandidates(judgeRoleChain(settings, registry), settings, sessionModel)) {
 		const rejection = activeRejection(registry, candidate);
 		if (!rejection) return undefined;
-		if (kindOf(candidate) === "native") {
-			first ??= `${formatModelStringWithRouting(candidate.model)} ${rejection.reason}`;
-		}
+		first ??= `${formatModelStringWithRouting(candidate.model)} ${rejection.reason}`;
 	}
 	return first;
 }
@@ -567,8 +461,7 @@ export interface NativeJudgmentDeps {
  * Answers `request` on the native backend the `judge` role resolves to, for per-turn classifiers
  * (auto-prewalk, auto-parallel) whose thresholds assume calibrated probabilities. Answers are shared
  * across the session tree through {@link sharedJudgmentCache}; usage is labelled `purpose`.
- * @throws when the cached role chain does not lead with a native backend (it can lag {@link hasNativeJudge}
- * after a credential or discovery change), after `timeoutMs`, on abort, or when the provider fails.
+ * @throws when no native candidate answers, after `timeoutMs`, or on abort.
  */
 export async function judgeNatively<Q extends Questions>(
 	purpose: string,
@@ -588,10 +481,7 @@ export async function judgeNatively<Q extends Questions>(
 	});
 	const timeout = AbortSignal.timeout(timeoutMs);
 	const options = { signal: deps.signal ? AbortSignal.any([deps.signal, timeout]) : timeout };
-	return judge.withCandidate((candidate, kind) => {
-		if (kind !== "native") throw new Error(`${purpose}: the judge role has no native backend`);
-		return candidate.judge(request, options);
-	}, options);
+	return judge.judge(request, options);
 }
 
 /**
@@ -603,13 +493,10 @@ export class ChainJudge implements Judge {
 	readonly label = "judge role chain";
 	readonly #deps: JudgeDeps;
 	readonly #telemetry: AgentTelemetry | undefined;
-	/** Text-judgment candidates memoized per resolved chain; image candidates depend on each request's images. */
-	#candidates: { chain: RoleChainCandidate[]; list: RoleChainCandidate[] } | undefined;
 	#lead:
 		| {
-				source: { pool: Model[]; roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] };
+				source: { pool: Model[]; roleChain: RoleChainCandidate[] };
 				roleChain: RoleChainCandidate[];
-				list: RoleChainCandidate[];
 		  }
 		| undefined;
 	#leadWarned = false;
@@ -636,24 +523,13 @@ export class ChainJudge implements Judge {
 		}
 		checkBoxQuestions(request);
 		return this.#withCandidate(
-			async (candidateJudge, _kind, _model, prepared) => {
-				if (!prepared) return candidateJudge.judge(request, options);
-				const result = await candidateJudge.judge({ ...request, images: prepared.images }, options);
-				return prepared.fitted ? sourceBoxes(request.questions, result, prepared.fitted) : result;
+			async (candidateJudge, fitted) => {
+				if (!fitted) return candidateJudge.judge(request, options);
+				const result = await candidateJudge.judge({ ...request, images: fitted.map(fit => fit.image) }, options);
+				return sourceBoxes(request.questions, result, fitted);
 			},
 			options,
 			request,
-			requestImages.length === 0
-				? undefined
-				: async (model, kind) => {
-						if (kind === "local") return undefined;
-						const fitted = kind === "native" ? await fitNativeImages(model, requestImages) : undefined;
-						// Judge images are not user attachments, so they keep the cap.
-						const images = fitted
-							? fitted.map(fit => fit.image)
-							: ((await normalizeModelContextImages([...requestImages], { model, autoResize: true })) ?? []);
-						return { images, fitted };
-					},
 		);
 	}
 
@@ -666,33 +542,47 @@ export class ChainJudge implements Judge {
 		return this.#resolveCandidates()[0]?.model;
 	}
 
-	async withCandidate<T>(run: (judge: Judge, kind: JudgeKind) => Promise<T>, options: JudgeOptions = {}): Promise<T> {
-		return this.#withCandidate((judge, kind) => run(judge, kind), options);
+	async withCandidate<T>(run: (judge: Judge) => Promise<T>, options: JudgeOptions = {}): Promise<T> {
+		return this.#withCandidate(run, options);
 	}
 
 	/** Run `run` against each candidate able to answer `request` (any candidate when omitted) until one succeeds. */
 	async #withCandidate<T>(
-		run: (judge: Judge, kind: JudgeKind, model: Model, prepared?: PreparedImages) => Promise<T>,
+		run: (judge: Judge, fitted?: FittedImage[]) => Promise<T>,
 		options: JudgeOptions,
 		request?: JudgmentRequest,
-		prepare?: (model: Model, kind: JudgeKind) => Promise<PreparedImages | undefined>,
 	): Promise<T> {
-		const requiresImages = (request?.images?.length ?? 0) > 0;
+		const images = request?.images ?? [];
 		const signal = options.signal;
 		const timeoutMs = cfgJudgmentAttemptTimeoutMs.get(this.#deps.settings);
 		let lastFailure: string | undefined;
 		let lastUnavailable: string | undefined;
-		let compatibleCandidate = false;
-		let unsupportedCandidate = false;
-		const candidates = this.#resolveCandidates(request);
+		signal?.throwIfAborted();
+		const candidates = this.#resolveCandidates();
+		if (candidates.length === 0) throw new Error(this.#noCandidateMessage());
+		const requiresBoxes = request !== undefined && asksForBoxes(request.questions);
+		const compatible =
+			images.length === 0
+				? candidates
+				: candidates.filter(
+						({ model }) =>
+							nativeTakesImages(model, images) && (!requiresBoxes || nativeJudgmentSupportsBoxes(model)),
+					);
+		if (compatible.length === 0) {
+			throw new Error(
+				requiresBoxes
+					? "judgment: no native judge candidate answers box questions"
+					: "judgment: no compatible native judge candidate supports images",
+			);
+		}
 		const rejections = this.#rejections();
 		const timeouts = this.#timeouts();
 		// A slow judge only gives way to a fallback the user configured: the per-attempt deadline and the
 		// timed-out-route skip apply while an explicit candidate remains, and a timeout never hands the work
-		// to an implicit (priority-default or session) candidate.
-		const lastExplicitIndex = candidates.findLastIndex(candidate => candidate.explicit);
+		// to an implicit (priority-default) candidate.
+		const lastExplicitIndex = compatible.findLastIndex(candidate => candidate.explicit);
 		let timedOutBefore = false;
-		for (const [index, candidate] of candidates.entries()) {
+		for (const [index, candidate] of compatible.entries()) {
 			if (signal?.aborted) {
 				throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
 			}
@@ -715,25 +605,20 @@ export class ChainJudge implements Judge {
 			}
 			// Outside the candidate's failure handling: a refusal ends the judgment.
 			this.#deps.costGate?.admit();
-			const kind = kindOf(candidate);
 			let timeout: AbortSignal | undefined;
 			try {
 				// Image fitting is local work, not evidence that a provider route has stalled.
-				const prepared = prepare ? await untilAborted(signal, () => prepare(candidate.model, kind)) : undefined;
-				timeout = kind === "native" && configuredFallbackRemains ? AbortSignal.timeout(timeoutMs) : undefined;
+				const fitted = images.length
+					? await untilAborted(signal, () => fitNativeImages(candidate.model, images))
+					: undefined;
+				timeout = configuredFallbackRemains ? AbortSignal.timeout(timeoutMs) : undefined;
 				const candidateSignal = timeout ? (signal ? AbortSignal.any([signal, timeout]) : timeout) : signal;
 				const judge = await untilAborted(candidateSignal, () => this.#createJudge(candidate, candidateSignal));
 				if (!judge) {
 					lastUnavailable = `no API key for ${candidate.model.provider}/${candidate.model.id}`;
 					continue;
 				}
-				if (requiresImages && judge.supportsImages !== true) {
-					unsupportedCandidate = true;
-					lastUnavailable = `${identity} does not support image inputs`;
-					continue;
-				}
-				compatibleCandidate = true;
-				return await untilAborted(candidateSignal, () => run(judge, kind, candidate.model, prepared));
+				return await untilAborted(candidateSignal, () => run(judge, fitted));
 			} catch (error) {
 				if (signal?.aborted) {
 					throw signal.reason instanceof Error ? signal.reason : new AIError.AbortError("judgment aborted");
@@ -766,17 +651,11 @@ export class ChainJudge implements Judge {
 				});
 			}
 		}
-		if (requiresImages && !compatibleCandidate && unsupportedCandidate) {
-			throw new Error("judgment: no compatible judge candidate supports images");
-		}
-		if (candidates.length === 0) {
-			if (request && asksForBoxes(request.questions)) {
-				throw new Error("judgment: no judge candidate answers box questions");
-			}
-			if (requiresImages) throw new Error("judgment: no compatible judge candidate supports images");
-			throw new Error("judgment: no judge model available");
-		}
-		throw new Error(`judgment: every judge candidate failed: ${lastFailure ?? lastUnavailable ?? "unknown error"}`);
+		throw new Error(
+			lastFailure === undefined
+				? `judgment: no native Judge is available (${lastUnavailable ?? "no usable candidate"}). Configure a native model and credentials for the judge role.`
+				: `judgment: every native judge candidate failed: ${lastFailure}`,
+		);
 	}
 
 	/** Attribute one attempt: the ledger unless answered wholly from cache, and one telemetry span. */
@@ -830,139 +709,60 @@ export class ChainJudge implements Judge {
 		return timeouts;
 	}
 
-	#roleChains(): { roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] } {
+	#roleChain(): RoleChainCandidate[] {
 		const { settings, registry, leadModel, purpose } = this.#deps;
 		const cached = cachedJudgeRoleChain(settings, registry);
 		const selector = leadModel?.trim();
-		if (!selector) return cached;
-		if (this.#lead?.source === cached) return this.#lead;
+		if (!selector) return cached.roleChain;
+		if (this.#lead?.source === cached) return this.#lead.roleChain;
 		const resolved = resolveModelRoleValue(selector, cached.pool, { settings });
 		if (!resolved.model && !this.#leadWarned) {
 			this.#leadWarned = true;
-			logger.warn("judgment lead model matched no judge candidate; using the judge role chain", {
+			logger.warn("judgment lead selector matched no available native judge; using the judge role chain", {
 				leadModel: selector,
 				purpose,
 				warning: resolved.warning,
 			});
 		}
 		const roleChain = resolved.model ? leadRoleChain(cached.roleChain, resolved.model) : cached.roleChain;
-		const list = resolved.model ? textJudgeRoleChain(roleChain) : cached.list;
-		this.#lead = { source: cached, roleChain, list };
-		return this.#lead;
+		this.#lead = { source: cached, roleChain };
+		return roleChain;
 	}
 
-	#resolveCandidates(request?: JudgmentRequest): RoleChainCandidate[] {
-		const { sessionModel } = this.#deps;
-		const resolved = this.#roleChains();
-		const restricted = cfgNoJudge.get(this.#deps.settings) || cfgOffline.get(this.#deps.settings);
-		if (restricted && !sessionModel?.provider) return [];
-		const roleChain = restricted
-			? allowedJudgeCandidates(resolved.roleChain, this.#deps.settings, sessionModel)
-			: resolved.roleChain;
-		const chain = restricted ? textJudgeRoleChain(roleChain) : resolved.list;
-		const images = request?.images ?? [];
-		// A prompted model cannot locate anything, so no session fallback either.
-		if (request && asksForBoxes(request.questions)) {
-			return roleChain.filter(
-				candidate => nativeJudgmentSupportsBoxes(candidate.model) && nativeTakesImages(candidate.model, images),
-			);
-		}
-		if (images.length > 0) return withSessionFallback(imageJudgeRoleChain(roleChain, images), sessionModel, true);
-		if (restricted) return withSessionFallback(chain, sessionModel);
-		if (chain === this.#candidates?.chain) return this.#candidates.list;
-		const list = withSessionFallback(chain, sessionModel);
-		this.#candidates = { chain, list };
-		return list;
+	#resolveCandidates(): RoleChainCandidate[] {
+		return allowedJudgeCandidates(this.#roleChain(), this.#deps.settings, this.#deps.sessionModel);
+	}
+
+	#noCandidateMessage(): string {
+		const { settings, leadModel } = this.#deps;
+		const selectors = [
+			leadModel?.trim(),
+			settings.getModelRole("judge")?.trim(),
+			...(cfgRetryFallbackChains.get(settings).judge ?? []),
+		].filter(Boolean);
+		const detail = selectors.length
+			? ` None of these selectors resolved to an eligible native Judge: ${selectors.join(", ")}.`
+			: "";
+		return `judgment: no native Judge is available.${detail} Configure the judge role with a native judgment model (e.g. OpenAI Decisions or TypeSafe Jev) and its credentials.`;
 	}
 
 	async #createJudge(candidate: RoleChainCandidate, signal: AbortSignal | undefined): Promise<Judge | undefined> {
 		const model = candidate.model;
-		if (model.api === "local-inference") {
-			return new TextJudge(new LocalTextBackend(model.id, attempt => this.#report(attempt)));
-		}
 		if (!(await this.#deps.registry.getApiKey(model, this.#deps.sessionId, { signal }))) return undefined;
 		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);
-		if (isJudgmentApi(model.api)) {
-			const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
-			const judge = createNativeJudge(model, { apiKey, headers });
-			const registry = this.#deps.registry;
-			return withCandidateSignal(
-				nativeJudge(
-					judge,
-					model,
-					this.#deps.cache,
-					attempt => this.#report(attempt),
-					route => servedCatalogModel(registry, model, route),
-				),
-				signal,
-			);
-		}
-		// Resolve metadata after getApiKey so the session-sticky credential is recorded first.
-		const metadata = this.#deps.metadataResolver?.(model.provider);
-		const backend = chatTextBackend(model, {
-			apiKey,
-			sessionId: this.#deps.sessionId,
-			metadata,
-			// Sole attribution point for prompted judgments: TextJudge's result.usage
-			// aggregates these same attempts and must never be billed again.
-			onAttempt: attempt =>
-				this.#report({
-					role: "judge",
-					api: attempt.api,
-					provider: attempt.provider,
-					model: attempt.model,
-					usage: attempt.usage,
-					stopReason: attempt.stopReason,
-					errorMessage: attempt.errorMessage,
-					duration: attempt.duration,
-					startedAt: attempt.timestamp,
-				}),
-		});
-		return new TextJudge(backend);
-	}
-}
-
-/** Keyword completions through the shared on-device tiny-model worker. */
-class LocalTextBackend implements TextBackend {
-	readonly api = "local-inference";
-	readonly provider = "local";
-	readonly guardState = false;
-	readonly model: string;
-	readonly #reasoning: boolean;
-	readonly #report: (attempt: JudgmentAttempt) => void;
-
-	constructor(modelId: string, report: (attempt: JudgmentAttempt) => void) {
-		this.model = modelId;
-		this.#report = report;
-		this.#reasoning = getTinyLocalModelSpec(modelId)?.reasoning === true;
-	}
-
-	async complete(judgment: TextPrompt, options: JudgeOptions): Promise<TextCompletion> {
-		// Sub-2B models answer a bare user message as a question (or echo the
-		// system prompt); one merged turn ending in `Answer:` keeps them classifying.
-		const startedAt = Date.now();
-		const text = await tinyModelClient.complete(
-			this.model,
-			prompt.render(localPromptTemplate, { system: judgment.system, state: judgment.user }),
-			{
-				maxTokens: this.#reasoning ? LOCAL_REASONING_MAX_TOKENS : LOCAL_ANSWER_MAX_TOKENS,
-				signal: options.signal,
-			},
+		const headers = await this.#deps.registry.resolveModelHeaders(model, signal);
+		const judge = createNativeJudge(model, { apiKey, headers });
+		const registry = this.#deps.registry;
+		return withCandidateSignal(
+			nativeJudge(
+				judge,
+				model,
+				this.#deps.cache,
+				attempt => this.#report(attempt),
+				route => servedCatalogModel(registry, model, route),
+			),
+			signal,
 		);
-		if (!text) throw new Error(`judgment: local model ${this.model} returned no output`);
-		// On-device work bills nothing. An empty result may never have reached the worker, so only a
-		// produced answer is reported.
-		this.#report({
-			role: "judge",
-			api: this.api,
-			provider: this.provider,
-			model: this.model,
-			usage: tokenUsage(0, 0),
-			stopReason: "stop",
-			duration: Date.now() - startedAt,
-			startedAt,
-		});
-		return { text };
 	}
 }
 

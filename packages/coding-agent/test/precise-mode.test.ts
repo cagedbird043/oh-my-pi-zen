@@ -25,11 +25,13 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { NATIVE_JUDGE, NATIVE_JUDGE_SELECTOR } from "./helpers/native-judge";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const sharedAuthStorage = createInMemoryAuthStorage();
 sharedAuthStorage.keys.setRuntime("mock", "test-key");
 sharedAuthStorage.keys.setRuntime("anthropic", "test-key");
+sharedAuthStorage.keys.setRuntime(NATIVE_JUDGE.provider, "judge-key");
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -108,7 +110,9 @@ function createHarness(
 	const mock = createMockModel({ responses });
 	const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-mode-models.yml");
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => (kind === "all" ? [mock] : getAvailable(kind)));
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
+		kind === "all" ? [mock, NATIVE_JUDGE] : getAvailable(kind),
+	);
 	const modelSelector = `${mock.provider}/${mock.id}`;
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
@@ -117,7 +121,7 @@ function createHarness(
 		"todo.eager": "default",
 		"todo.reminders": options?.todoReminders === true,
 		"features.unexpectedStopDetection": options?.unexpectedStopDetection ?? "smart",
-		modelRoles: { default: modelSelector, judge: modelSelector },
+		modelRoles: { default: modelSelector, judge: NATIVE_JUDGE_SELECTOR },
 		"retry.fallbackChains": { judge: [] },
 	});
 	const recordTool: AgentTool = {
@@ -395,7 +399,7 @@ describe("AgentSession /precise mode stop handling", () => {
 		const modelRegistry = new ModelRegistry(sharedAuthStorage, "/nonexistent/precise-hook-models.yml");
 		const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
-			kind === "all" ? [mock] : getAvailable(kind),
+			kind === "all" ? [mock, NATIVE_JUDGE] : getAvailable(kind),
 		);
 		const modelSelector = `${mock.provider}/${mock.id}`;
 		const { session } = await createAgentSession({
@@ -411,7 +415,7 @@ describe("AgentSession /precise mode stop handling", () => {
 				"todo.enabled": false,
 				"todo.reminders": false,
 				"features.unexpectedStopDetection": "smart",
-				modelRoles: { default: modelSelector, judge: modelSelector },
+				modelRoles: { default: modelSelector, judge: NATIVE_JUDGE_SELECTOR },
 				"retry.fallbackChains": { judge: [] },
 			}),
 			...bareSessionOptions(),
