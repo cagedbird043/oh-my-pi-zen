@@ -124,8 +124,7 @@ export const cfgMnemopiRecallRelevance = register({
 			{
 				value: "on",
 				label: "On",
-				description:
-					"Filter with whichever model the judge role resolves to; an on-device judge may answer only some memories in time",
+				description: "Require a native relevance judgment; skip automatic recall if it fails",
 			},
 			{ value: "off", label: "Off", description: "Never filter; inject every recalled memory" },
 		],

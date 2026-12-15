@@ -43,6 +43,7 @@ import * as logger from "@oh-my-pi/pi-utils/logger";
 import { activateTodoTool } from "./helpers/agent-session-setup";
 import { flush as flushEventLoop, until } from "./helpers/fake-clock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
+import { NATIVE_JUDGE, NATIVE_JUDGE_SELECTOR } from "./helpers/native-judge";
 
 /** Parks a prompt inside its awaited `before_agent_start` hook. */
 type AgentStartGate = { entered: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> };
@@ -1021,12 +1022,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 	it("runs active-goal threshold compaction before unexpected-stop retry continuation", async () => {
 		setupGoalThreshold();
 		cfgFeaturesUnexpectedStopDetection.set(session.settings, "smart");
-		const judgeModel = createMockModel();
 		const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
-			kind === "all" ? [judgeModel] : getAvailable(kind),
+			kind === "all" ? [NATIVE_JUDGE] : getAvailable(kind),
 		);
-		session.settings.setModelRole("judge", `${judgeModel.provider}/${judgeModel.id}`);
+		session.settings.setModelRole("judge", NATIVE_JUDGE_SELECTOR);
 		cfgRetryFallbackChains.set(session.settings, { judge: [] });
 		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValue(true);
 		emitTurn(assistant(text("I should continue investigating another module."), "stop", OVER_THRESHOLD));

@@ -197,7 +197,7 @@ export const GenAIOperation = {
 	ExecuteTool: "execute_tool",
 	InvokeAgent: "invoke_agent",
 	Handoff: "handoff",
-	/** Typed judgment over a state (System One or a prompted judge model); a project extension value. */
+	/** Typed judgment over a state; a project extension value. */
 	Judgment: "judgment",
 	GenerateContent: "generate_content",
 	TextCompletion: "text_completion",

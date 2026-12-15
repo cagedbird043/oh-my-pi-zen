@@ -103,7 +103,6 @@ export interface ClassifyYieldToAskDeps {
 	registry: ModelRegistry;
 	sessionId?: string;
 	model?: Model;
-	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
 	signal?: AbortSignal;
@@ -240,7 +239,6 @@ export async function classifyYieldToAsk(
 			registry: deps.registry,
 			sessionModel: deps.model,
 			sessionId: deps.sessionId,
-			metadataResolver: deps.metadataResolver,
 			purpose: "yield-to-ask",
 			onUsage: deps.onUsage,
 			telemetry: deps.telemetry,

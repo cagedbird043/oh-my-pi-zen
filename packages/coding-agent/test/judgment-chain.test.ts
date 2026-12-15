@@ -1,19 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as path from "node:path";
-import type { ChatUsageEvent } from "@oh-my-pi/pi-agent-core";
-import type {
-	Api,
-	AssistantMessage,
-	ChoiceQuestion,
-	Context,
-	ImageContent,
-	Model,
-	NoulQuestion,
-	ScoreQuestion,
-} from "@oh-my-pi/pi-ai";
+import type { Api, ChoiceQuestion, ImageContent, Model, NoulQuestion, ScoreQuestion } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { cfgNoJudge, cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -30,6 +21,7 @@ import type { ModelUsageEntry } from "@oh-my-pi/pi-coding-agent/session/session-
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { tinyModelClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { FindTool, isFindEnabled } from "@oh-my-pi/pi-coding-agent/tools/jfind";
+import { checkToolInterception } from "@oh-my-pi/pi-coding-agent/tools/tool-interceptor";
 import * as imageResize from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -65,7 +57,6 @@ const LOCAL = getBundledModel("local", "qwen2.5-1.5b");
 const ONLINE = getBundledModel("anthropic", "claude-sonnet-4-6");
 if (!LOCAL || !ONLINE) throw new Error("Expected bundled local and online judge models");
 const ONLINE_BACKUP = { ...ONLINE, id: "claude-sonnet-judge-backup" } as Model<Api>;
-const TEXT_ONLY = { ...ONLINE, id: "text-only-judge", input: ["text"] } as Model<Api>;
 const VISION_CHAT = { ...ONLINE, id: "vision-chat-judge", input: ["text", "image"] } as Model<Api>;
 const OPENAI_DECISIONS = {
 	...JEV_PREVIEW,
@@ -107,11 +98,6 @@ const JEV_IMAGE: ImageContent = {
 	mimeType: "image/png",
 };
 
-const BUCKET_QUESTION: ChoiceQuestion<"trivial" | "moderate" | "hard"> = {
-	type: "choice",
-	instructions: "Choose a coarse task bucket.",
-	criteria: { trivial: "mechanical", moderate: "localized", hard: "deep" },
-};
 const TIER_QUESTION: ChoiceQuestion<"low" | "high"> = {
 	type: "choice",
 	instructions: "Choose the reasoning tier.",
@@ -165,35 +151,6 @@ function mockFetch(respond?: (url: string, body: string) => Response | undefined
 	return { urls, bodies, spy };
 }
 
-function reply(model: Model<Api>, text: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 3,
-			output: 1,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 4,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
-
-/** Prompted judges answer `text(model, context)` and report the attempt. */
-const mockChat = (text: (model: Model<Api>, context: Context) => string) =>
-	vi.spyOn(ai, "completeSimple").mockImplementation(async (model, context) => {
-		const response = reply(model, text(model, context));
-		return response;
-	});
-
-const imagesOf = (content: unknown) =>
-	Array.isArray(content) ? content.filter((block): block is ImageContent => block.type === "image") : [];
 const metadataOf = (data: string) => new Bun.Image(Buffer.from(data, "base64")).metadata();
 
 /** Native judges on a loopback server; the primary hangs until `recover()`. Attempts get a 200 ms deadline. */
@@ -284,24 +241,22 @@ afterEach(() => {
 });
 
 describe("ChainJudge", () => {
-	it.each(["models.noJudge", "models.offline"])(
-		"%s prevents foreign judge requests and retains same-provider fallback",
-		async key => {
-			const settings = Settings.isolated({ [key]: true, modelRoles: { judge: ref(JEV_PREVIEW) } });
-			const registry = makeRegistry([JEV_PREVIEW, ONLINE], KEYS);
-			const { spy } = mockFetch();
-			const complete = mockChat(() => "level: low");
-
-			const result = await new ChainJudge({ settings, registry, purpose: "test", sessionModel: ONLINE }).judge({
-				state: "rename a local",
-				questions: { level: TIER_QUESTION },
-			});
-
-			expect(result.answers.level.choice).toBe("low");
-			expect(spy).not.toHaveBeenCalled();
-			expect(complete).toHaveBeenCalled();
-		},
-	);
+	it.each(["models.noJudge", "models.offline"])("%s restricts native judges to the active provider", async key => {
+		const { settings, registry, judge } = setup([JEV_PREVIEW, OPENAI_DECISIONS]);
+		(key === "models.noJudge" ? cfgNoJudge : cfgOffline).set(settings, true);
+		const { urls } = mockFetch(() => predicate());
+		await expect(judge({ sessionModel: ONLINE }).judge(LEVEL_REQUEST)).rejects.toThrow(
+			"no native Judge is available",
+		);
+		expect(hasNativeJudge(settings, registry, ONLINE)).toBe(false);
+		expect(urls).toEqual([]);
+		const result = await judge({ sessionModel: { ...ONLINE, provider: "openai" } }).judge({
+			state: "look at this",
+			questions: VISIBLE,
+		});
+		expect(result.answers.visible.noul).toBe(0.75);
+		expect(urls).toEqual(["https://api.openai.com/v1/decisions"]);
+	});
 
 	it.each([false, true])("tries the lead first and falls back on failure (%s)", async leadFails => {
 		const { judge } = setup([JEV_PREVIEW], [JEV_PREVIEW, OPENROUTER_JEV]);
@@ -330,15 +285,15 @@ describe("ChainJudge", () => {
 		const { judge } = setup([JEV_PREVIEW, OPENROUTER_JEV]);
 		const { urls } = mockFetch(() => new Response("rejected", { status: 400 }));
 		await expect(judge({ leadModel: ref(OPENROUTER_JEV) }).judge(LEVEL_REQUEST)).rejects.toThrow(
-			"every judge candidate failed",
+			"every native judge candidate failed",
 		);
 		expect(urls).toEqual([OPENROUTER_DECISIONS_URL, TYPESAFE_URL]);
 	});
 
-	it("ignores a lead that matches no candidate", async () => {
-		const { judge } = setup([JEV_PREVIEW]);
+	it("ignores an explicit chat lead and uses the native role", async () => {
+		const { judge } = setup([JEV_PREVIEW], [JEV_PREVIEW, ONLINE]);
 		const { urls } = mockFetch();
-		const chain = judge({ leadModel: "nace/drex-max-v1.1" });
+		const chain = judge({ leadModel: ref(ONLINE) });
 		const result = await chain.judge(LEVEL_REQUEST);
 		expect(result.answers.level.choice).toBe("high");
 		expect(chain.primaryModel()?.id).toBe(JEV_PREVIEW.id);
@@ -360,37 +315,19 @@ describe("ChainJudge", () => {
 		expect(hasNativeJudge(settings, registry)).toBe(false);
 	});
 
-	it("falls from a coarse local question to a tiered online question", async () => {
-		const { judge } = setup([LOCAL, ONLINE]);
-		const kinds: string[] = [];
-		let localPrompt = "";
-		let onlinePrompt = "";
-		vi.spyOn(tinyModelClient, "complete").mockImplementation(async (_model, promptText) => {
-			localPrompt = promptText;
-			return "not a bucket";
-		});
-		mockChat((_model, context) => {
-			onlinePrompt = context.systemPrompt?.join("\n") ?? "";
-			return "level: high";
-		});
+	it("rejects explicit chat and local selectors without making any attempt", async () => {
+		const { judge } = setup([ONLINE, LOCAL]);
+		const { spy } = mockFetch();
+		const chat = vi.spyOn(ai, "completeSimple");
+		const local = vi.spyOn(tinyModelClient, "complete");
 		const onUsage = vi.fn();
-		const state = "refactor the scheduler";
-
-		const answer = await judge({ onUsage }).withCandidate(async (candidate, kind) => {
-			kinds.push(kind);
-			if (kind === "local") {
-				return (await candidate.judge({ state, questions: { bucket: BUCKET_QUESTION } })).answers.bucket.choice;
-			}
-			return (await candidate.judge({ state, questions: { level: TIER_QUESTION } })).answers.level.choice;
-		});
-
-		expect(answer).toBe("high");
-		expect(kinds).toEqual(["local", "online"]);
-		for (const word of ["trivial", "moderate", "hard"]) expect(localPrompt).toContain(word);
-		for (const word of ["low", "high"]) expect(onlinePrompt).toContain(word);
-		expect(onUsage).toHaveBeenCalledWith(
-			expect.objectContaining({ role: "judge", provider: ONLINE.provider, model: ONLINE.id }),
+		await expect(judge({ leadModel: ref(LOCAL), onUsage }).judge(LEVEL_REQUEST)).rejects.toThrow(
+			`${ref(LOCAL)}, ${ref(ONLINE)}`,
 		);
+		expect(spy).not.toHaveBeenCalled();
+		expect(chat).not.toHaveBeenCalled();
+		expect(local).not.toHaveBeenCalled();
+		expect(onUsage).not.toHaveBeenCalled();
 	});
 
 	it("sends the selected TypeSafe model, journals its usage on the active branch, and stops once the session changes", async () => {
@@ -422,28 +359,16 @@ describe("ChainJudge", () => {
 		expect(usageEntries()).toHaveLength(0);
 	});
 
-	it("journals an answered on-device judgment once, with zero usage", async () => {
-		const { judge } = setup([LOCAL], [LOCAL], {});
-		vi.spyOn(tinyModelClient, "complete").mockResolvedValue("hard");
-		const manager = SessionManager.inMemory();
-
-		const result = await judge({ purpose: "auto-thinking", onUsage: journalJudgmentUsage(manager) }).judge({
-			state: "refactor the scheduler",
-			questions: { bucket: BUCKET_QUESTION },
-		});
-
-		expect(result.answers.bucket.choice).toBe("hard");
-		const usage = manager.getBranch().filter(entry => entry.type === "model_usage");
-		expect(usage).toHaveLength(1);
-		expect(usage[0]).toMatchObject({
-			purpose: "auto-thinking",
-			role: "judge",
-			api: "local-inference",
-			model: LOCAL.id,
-			usage: { input: 0, output: 0, totalTokens: 0, cost: { total: 0 } },
-			stopReason: "stop",
-		});
-		expect(usage[0]).not.toHaveProperty("judgment");
+	it("reports missing native credentials without using the chat session model", async () => {
+		const { judge, registry } = setup([JEV_PREVIEW], [JEV_PREVIEW, ONLINE_BACKUP]);
+		vi.spyOn(registry, "getApiKey").mockResolvedValue(undefined);
+		const { spy } = mockFetch();
+		const chat = vi.spyOn(ai, "completeSimple");
+		await expect(judge({ sessionModel: ONLINE_BACKUP }).judge(LEVEL_REQUEST)).rejects.toThrow(
+			"no API key for typesafe/jev-preview",
+		);
+		expect(spy).not.toHaveBeenCalled();
+		expect(chat).not.toHaveBeenCalled();
 	});
 
 	it("falls back from a failed native judge only to another native judge", async () => {
@@ -545,7 +470,7 @@ describe("ChainJudge", () => {
 	});
 
 	it("skips text-only chat and local candidates for image judgments", async () => {
-		const { judge } = setup([TEXT_ONLY, LOCAL, OPENAI_DECISIONS]);
+		const { judge } = setup([ONLINE, LOCAL, OPENAI_DECISIONS]);
 		const chat = vi.spyOn(ai, "completeSimple");
 		const local = vi.spyOn(tinyModelClient, "complete");
 		const { bodies } = mockFetch(() => predicate());
@@ -691,101 +616,20 @@ describe("ChainJudge", () => {
 			});
 
 		await expect(ask(1)).rejects.toThrow('box question "button" names image 1, but the request has 1 images');
-		await expect(ask(0)).rejects.toThrow("judgment: no judge candidate answers box questions");
+		await expect(ask(0)).rejects.toThrow("judgment: no native judge candidate answers box questions");
 		expect(spy).not.toHaveBeenCalled();
 		expect(chat).not.toHaveBeenCalled();
 	});
 
-	it.each([
-		{ name: "no candidate supports images", chain: [LOCAL], keys: {} as Record<string, string> },
-		{
-			name: "the session model cannot take images",
-			chain: [JEV_PREVIEW, OPENROUTER_TEXT_ONLY],
-			sessionModel: TEXT_ONLY,
-			keys: { anthropic: "text-key" },
-		},
-	])("reports an explicit error when $name", async ({ chain, keys, sessionModel }) => {
-		const { judge } = setup(chain, chain, keys);
+	it("does not substitute vision chat when the native route cannot take images", async () => {
+		const { judge } = setup([JEV_PREVIEW, VISION_CHAT]);
 		const { spy } = mockFetch();
-		const local = vi.spyOn(tinyModelClient, "complete");
 		const chat = vi.spyOn(ai, "completeSimple");
-
-		await expect(judge({ sessionModel }).judge(imageRequest([IMAGE_ONE]))).rejects.toThrow(
-			"judgment: no compatible judge candidate supports images",
+		await expect(judge({ sessionModel: VISION_CHAT }).judge(imageRequest([IMAGE_ONE]))).rejects.toThrow(
+			"no compatible native judge candidate supports images",
 		);
 		expect(spy).not.toHaveBeenCalled();
-		expect(local).not.toHaveBeenCalled();
 		expect(chat).not.toHaveBeenCalled();
-	});
-
-	it.each([
-		{ name: "after filtering the text-only native candidate", chain: [OPENROUTER_TEXT_ONLY, VISION_CHAT] },
-		{
-			name: "from a capable session model when filtering removes every native",
-			chain: [JEV_PREVIEW, OPENROUTER_TEXT_ONLY],
-			sessionModel: VISION_CHAT,
-		},
-	])("uses vision chat $name", async ({ chain, sessionModel }) => {
-		const { judge } = setup(chain);
-		const { spy } = mockFetch();
-		let userContent: unknown;
-		const chat = mockChat((_model, context) => {
-			userContent = context.messages.find(message => message.role === "user")?.content;
-			return "visible: yes";
-		});
-
-		const result = await judge({ sessionModel }).judge(imageRequest([IMAGE_ONE]));
-
-		expect(result.answers.visible.noul).toBe(1);
-		expect(spy).not.toHaveBeenCalled();
-		expect(chat).toHaveBeenCalledTimes(1);
-		const imageBlocks = imagesOf(userContent);
-		expect(imageBlocks).toHaveLength(1);
-		const { width, height } = await metadataOf(imageBlocks[0]!.data);
-		expect(Math.min(width, height)).toBeGreaterThanOrEqual(200);
-		expect(imageBlocks[0]?.data).not.toBe(IMAGE_ONE.data);
-	});
-
-	it("normalizes prompted image inputs for each selected model without mutating originals", async () => {
-		const stbModel = { ...VISION_CHAT, id: "stb-vision-chat-judge", imageInputDecoder: "stb" } as Model<Api>;
-		const { judge } = setup([stbModel, VISION_CHAT]);
-		const tinyImage: ImageContent = { ...IMAGE_ONE, detail: "original" };
-		const webpBytes = await new Bun.Image(Buffer.from(IMAGE_ONE.data, "base64"))
-			.resize(200, 200, { filter: "nearest" })
-			.webp({ quality: 90 })
-			.bytes();
-		const webpImage: ImageContent = {
-			type: "image",
-			data: Buffer.from(webpBytes).toString("base64"),
-			mimeType: "image/webp",
-			detail: "high",
-		};
-		const attempts: Array<{ model: Model<Api>; images: ImageContent[] }> = [];
-		mockChat((model, context) => {
-			attempts.push({ model, images: imagesOf(context.messages.find(message => message.role === "user")?.content) });
-			if (attempts.length === 1) throw new Error("first prompted candidate failed");
-			return "visible: yes";
-		});
-
-		const result = await judge().judge(imageRequest([tinyImage, webpImage]));
-
-		expect(result.answers.visible.noul).toBe(1);
-		expect(attempts.map(({ model }) => model.id)).toEqual([stbModel.id, VISION_CHAT.id]);
-		const [stbImages, fallbackImages] = attempts.map(attempt => attempt.images);
-		expect(stbImages).toHaveLength(2);
-		expect(stbImages![0]).toMatchObject({ detail: "original" });
-		expect(stbImages![1]).toMatchObject({ detail: "high" });
-		expect(stbImages![1]?.mimeType).not.toBe("image/webp");
-		for (const [index, original] of [tinyImage, webpImage].entries()) {
-			expect(stbImages![index]?.data).not.toBe(original.data);
-			const { width, height } = await metadataOf(stbImages![index]!.data);
-			expect(Math.min(width, height)).toBeGreaterThanOrEqual(200);
-		}
-		expect(fallbackImages?.[1]).toEqual(webpImage);
-		expect(fallbackImages?.[0]?.detail).toBe("original");
-		expect(fallbackImages?.[0]?.data).not.toBe(tinyImage.data);
-		expect(tinyImage).toEqual({ ...IMAGE_ONE, detail: "original" });
-		expect(webpImage.mimeType).toBe("image/webp");
 	});
 
 	it("falls from one image native to another without prompting", async () => {
@@ -919,39 +763,37 @@ describe("ChainJudge", () => {
 	});
 
 	it("propagates caller abort without attempting a fallback", async () => {
-		const { registry, judge } = setup([ONLINE, LOCAL]);
+		const { registry, judge } = setup([JEV_PREVIEW, OPENROUTER_JEV]);
 		const controller = new AbortController();
-		vi.spyOn(registry, "getApiKey").mockImplementation(async () => {
+		const credentials = vi.spyOn(registry, "getApiKey").mockImplementation(async () => {
 			controller.abort(new Error("caller stopped"));
 			throw new Error("credential refresh interrupted");
 		});
-		const local = vi.spyOn(tinyModelClient, "complete");
 
 		await expect(
 			judge().judge({ state: "x", questions: { level: TIER_QUESTION } }, { signal: controller.signal }),
 		).rejects.toThrow("caller stopped");
-		expect(local).not.toHaveBeenCalled();
+		expect(credentials).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not append a session model already present in the configured chain", async () => {
-		const { judge } = setup([ONLINE, ONLINE_BACKUP]);
-		const attempted: string[] = [];
-		mockChat(model => {
-			attempted.push(model.id);
-			return model.id === ONLINE.id ? "unparseable" : "level: low";
+	it("does not implicitly fall back to the active chat model", async () => {
+		const registry = makeRegistry([ONLINE], KEYS);
+		const judge = new ChainJudge({
+			settings: Settings.isolated({}),
+			registry,
+			sessionModel: ONLINE,
+			purpose: "test",
 		});
-
-		const result = await judge({ sessionModel: ONLINE }).judge(LEVEL_REQUEST);
-
-		expect(result.answers.level.choice).toBe("low");
-		// The primary's three entries are its initial completion plus two format
-		// corrections. A duplicated session fallback would add another three.
-		expect(attempted).toEqual([ONLINE.id, ONLINE.id, ONLINE.id, ONLINE_BACKUP.id]);
+		const chat = vi.spyOn(ai, "completeSimple");
+		const { spy } = mockFetch();
+		await expect(judge.judge(LEVEL_REQUEST)).rejects.toThrow("Configure the judge role with a native judgment model");
+		expect(chat).not.toHaveBeenCalled();
+		expect(spy).not.toHaveBeenCalled();
 	});
 
 	it("follows a judge role change inside the chain reuse window, agreeing with the native gate", () => {
 		const { settings, registry, judge } = setup([ONLINE], [JEV_PREVIEW, ONLINE]);
-		expect(judge().primaryModel()?.id).toBe(ONLINE.id);
+		expect(judge().primaryModel()).toBeUndefined();
 		cfgModelRoles.override(settings, { judge: ref(JEV_PREVIEW) });
 		// A gated feature (find, tab.goal) passes on a native judge, so its judge must route there too.
 		expect(hasNativeJudge(settings, registry)).toBe(true);
@@ -1386,29 +1228,20 @@ describe("ChainJudge", () => {
 		});
 	});
 
-	it("bills a chat-backed judgment once per completion attempt on the ledger and in telemetry", async () => {
-		const { judge } = setup([ONLINE]);
-		const replies = ["no idea", "level: high"];
-		vi.spyOn(ai, "completeSimple").mockImplementation(async (model, _context) => {
-			const response = reply(model, replies.shift() ?? "");
-			response.usage.cost = { input: 0.01, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 };
-			return response;
-		});
-		const onUsage = vi.fn();
-		const events: ChatUsageEvent[] = [];
-
-		// Telemetry hooks fire synchronously inside the attempt report.
-		const result = await judge({ onUsage, telemetry: { onChatUsage: event => void events.push(event) } }).judge(
-			LEVEL_REQUEST,
+	it("preserves native probabilities on both sides of the tool interception threshold", async () => {
+		const { judge } = setup([ONLINE, LOCAL, OPENAI_DECISIONS]);
+		const { urls } = mockFetch((_url, body) =>
+			decision([{ type: "predicate", name: "q0", probability: body.includes("below") ? 0.69 : 0.71 }]),
 		);
-
-		expect(result.answers.level.choice).toBe("high");
-		// Two attempts (initial + format correction): each billed once, never re-billed from the aggregate result.
-		expect(onUsage.mock.calls.map(([usage]) => usage.usage.cost.total)).toEqual([0.01, 0.01]);
-		const cost = { usd: 0.01, inputUsd: 0.01, outputUsd: 0 };
-		expect(events.map(event => [event.operation, event.cost])).toEqual([
-			["judgment", cost],
-			["judgment", cost],
-		]);
+		const options = {
+			judge: judge(),
+			rules: [{ tools: "eval", question: "Does this require interception?", message: "Use the dedicated tool." }],
+		};
+		expect((await checkToolInterception("eval", { code: "below" }, options)).block).toBe(false);
+		expect(await checkToolInterception("eval", { code: "above" }, options)).toMatchObject({
+			block: true,
+			message: "Use the dedicated tool.",
+		});
+		expect(urls).toEqual(Array(2).fill("https://api.openai.com/v1/decisions"));
 	});
 });

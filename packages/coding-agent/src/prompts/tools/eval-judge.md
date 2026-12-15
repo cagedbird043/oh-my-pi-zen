@@ -20,7 +20,7 @@ await judge(state, questions, { images?: [path | ImageContent, …] }) → `{id:
 {% endif %}
     Typed judgment over one `state` (non-empty {% if py %}str{% else %}string{% endif %} | JSON object | JSON array).
     - Every question sees the same state and is answered independently: batch independent questions into one call.
-    - Cheap and fast (TypeSafe when credentialed, else the tiny/smol chat model); prefer over `completion()` for classification, yes/no, ranking.
+    - `judge` and batches require a native judgment backend (e.g. OpenAI Decisions or TypeSafe Jev). If unavailable, configure the `judge` model role and credentials; ordinary chat models cannot provide these probabilities.
     - Two or more states → `{% if py %}judge_batch{% else %}judgeBatch{% endif %}`, never a loop of `judge()`.
     - The judge does not reason: ask explicit, atomic questions about observable facts and combine the answers in code. Not "is this spam?" but "promises an unexpected prize?", "sender name conflicts with email domain?", "pressures to act fast?".
     `questions`: `{id: q}` where q is one of
