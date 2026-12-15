@@ -417,13 +417,10 @@ describe("role priorities and chains", () => {
 		]);
 	});
 
-	test("judge defaults follow the @tiny/@smol/@default roles instead of matching Vertex `@default` ids", () => {
+	test("judge defaults never inherit chat role assignments", () => {
 		const models = [rc("google-vertex", "claude-opus-4-8@default"), rc("local", "qwen-small"), rc("local", "big")];
 		const settings = roles({ tiny: "local/qwen-small", default: "local/big" });
-		expect(resolveRoleChain("judge", settings, models).map(candidate => route(candidate.model))).toEqual([
-			"local/qwen-small",
-			"local/big",
-		]);
+		expect(resolveRoleChain("judge", settings, models)).toEqual([]);
 	});
 
 	test("memory inherits configured tiny without kind roles inheriting configured default", () => {

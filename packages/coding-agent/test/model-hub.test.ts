@@ -410,7 +410,10 @@ describe("ModelHub", () => {
 		});
 
 		test("a chat-only --models scope keeps non-chat runners and their role assignments (#14016)", () => {
-			const judge = makeModel("openrouter", "~typesafe/jev-latest", "judge");
+			const judge: Model = {
+				...makeModel("openrouter", "~typesafe/jev-latest", "judge"),
+				api: "openrouter-decisions",
+			};
 			const { hub } = createHub([CHAT], {
 				scoped: true,
 				settings: { modelRoles: { judge: "openrouter/~typesafe/jev-latest" } },
@@ -902,11 +905,11 @@ describe("ModelHub", () => {
 		test("role strip offers only roles the model can fill", () => {
 			const { hub } = createHub([CHAT, makeModel("web", "perplexity", "search")], { scoped: true });
 			press(hub, "\t", ..."chat-model", ENTER);
-			const chatRoles = ["default", "smol", "judge", "retry-fallback"];
-			expectText(footer(hub, 400), chatRoles, ["image", "web", "speech", "dictation"]);
+			const chatRoles = ["default", "smol", "retry-fallback"];
+			expectText(footer(hub, 400), chatRoles, ["image", "web", "speech", "dictation", "judge"]);
 			press(hub, ESC, ESC, ..."perplexity", ENTER); // close strip, clear query
 			// Fallback chains feed chat-section roles: a search model is no chain key.
-			expectText(footer(hub, 400), ["web"], ["fallbacks:", ...chatRoles]);
+			expectText(footer(hub, 400), ["web"], ["fallbacks:", "judge", ...chatRoles]);
 		});
 
 		test("overflowing role strip scrolls left so the selected chip stays visible", () => {

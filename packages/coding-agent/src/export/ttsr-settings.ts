@@ -32,9 +32,13 @@ export const cfgTtsrJudge = register({
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Judge only when the judge role resolves to a native TypeSafe jev model",
+				description: "Enable judged rules when the judge role has an available native backend",
 			},
-			{ value: "on", label: "On", description: "Always judge, whichever model the judge role resolves to" },
+			{
+				value: "on",
+				label: "On",
+				description: "Enable judged rules even if the native backend is temporarily unavailable",
+			},
 			{ value: "off", label: "Off", description: "Never judge; question rules stay inactive" },
 		],
 	},
