@@ -1,5 +1,6 @@
 import { dirname } from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { Judge } from "@oh-my-pi/pi-ai";
 import type {
 	MemoryFacadeStats,
 	MnemopiOptions,
@@ -17,7 +18,7 @@ import {
 	truncateRecallQuery,
 } from "../hindsight/content";
 import { countUserTurns, extractMessages } from "../hindsight/transcript";
-import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
+import { hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import {
 	findPersistedRecall,
 	type MemoryRecallChangesDetails,
@@ -211,7 +212,7 @@ export interface MnemopiSessionStateOptions {
 	lastRetainedTurn?: number;
 	hasRecalledForFirstTurn?: boolean;
 	/** Override the judge-role chain that `mnemopi.recallRelevance` consults. */
-	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	automaticRecallJudge?: Judge;
 	/** Override how long automatic recall waits for each of its query embedding and relevance check. */
 	automaticRecallTimeoutMs?: number;
 }
@@ -279,7 +280,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	/** Load of the retained-turn cursor from the retain bank; cleared when the conversation changes. */
 	#retentionCursor: Promise<void> | undefined;
 	#recallGeneration = 0;
-	readonly #automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	readonly #automaticRecallJudge?: Judge;
 	readonly #automaticRecallTimeoutMs: number;
 
 	constructor(options: MnemopiSessionStateOptions) {
@@ -649,9 +650,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	}
 
 	/**
-	 * Narrows `candidates` to the ones the judge answers relevant to `query`. `auto` accepts only a native
-	 * judge; a local judge asked one candidate at a time may answer only some before the deadline, and the
-	 * rest are dropped. Undefined when the check failed or the caller aborted.
+	 * Narrows `candidates` to the ones the native judge answers relevant to `query`.
+	 * Undefined when the check failed or the caller aborted.
 	 */
 	async #filterAutomaticRecall<T extends { content: string }>(
 		query: string,
@@ -661,7 +661,6 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		if (signal?.aborted) return undefined;
 		if (candidates.length === 0) return candidates;
 		const { settings, modelRegistry } = this.session;
-		const nativeOnly = cfgMnemopiRecallRelevance.get(settings) === "auto";
 		try {
 			const judge =
 				this.#automaticRecallJudge ??
@@ -670,7 +669,6 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					registry: modelRegistry,
 					sessionModel: this.session.model,
 					sessionId: this.sessionId,
-					metadataResolver: provider => this.session.agent.metadataForProvider(provider),
 					purpose: "memory-relevance",
 					onUsage: journalJudgmentUsage(this.session.sessionManager),
 					telemetry: this.session.agent.telemetry,
@@ -679,7 +677,6 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			return await filterRelevantMemories(query, candidates, judge, {
 				signal,
 				timeoutMs: this.#automaticRecallTimeoutMs,
-				nativeOnly,
 			});
 		} catch (error) {
 			if (!signal?.aborted) {

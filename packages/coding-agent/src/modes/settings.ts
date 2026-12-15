@@ -709,7 +709,7 @@ export const cfgTuiAutoGraph = register({
 			{
 				value: "auto",
 				label: "Auto",
-				description: "Smart when the judge role resolves to a native TypeSafe jev model, else Always",
+				description: "Smart when the judge role has a native backend, else Always",
 			},
 			{
 				value: "smart",
