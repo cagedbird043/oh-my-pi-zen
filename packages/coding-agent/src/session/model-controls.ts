@@ -780,7 +780,6 @@ export class ModelControls {
 						model,
 						sessionId: this.#host.sessionId(),
 						signal: controller.signal,
-						metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
 						onUsage: usage => {
 							const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
 							if (entryId) usageOwner.parentId = entryId;

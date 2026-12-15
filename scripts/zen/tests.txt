@@ -56,3 +56,9 @@ packages/coding-agent/test/settings-manager.test.ts
 packages/coding-agent/test/sdk-computer-user-wait.test.ts
 packages/catalog/test/codex-client-version-xdg.test.ts
 packages/coding-agent/test/agent-file-links.test.ts
+packages/ai/test/judgment.test.ts
+packages/coding-agent/test/judgment-chain.test.ts
+packages/coding-agent/test/eval/judgment-bridge.test.ts
+packages/coding-agent/test/eval/judgment-batch-bridge.test.ts
+packages/coding-agent/test/role-info.test.ts
+packages/coding-agent/test/tools/tool-interceptor.test.ts

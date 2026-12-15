@@ -255,7 +255,7 @@ export function sessionJudge(
 ): ChainJudge {
 	const { session } = options;
 	const registry = session.modelRegistry;
-	if (!registry) throw new ToolError("judge() has no model registry.");
+	if (!registry) throw new ToolError("Judgment requires a model registry and a configured native Judge.");
 	const journal = journalJudgmentUsage(session.sessionManager);
 	return resolveJudge({
 		settings: session.settings,

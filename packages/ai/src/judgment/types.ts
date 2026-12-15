@@ -4,13 +4,9 @@
  * A {@link Judge} answers a map of named questions — {@link ChoiceQuestion}
  * (one option from a fixed set), {@link NoulQuestion} (probability that a
  * yes/no condition holds), {@link ScoreQuestion} (position on ordered levels),
- * {@link BoxQuestion} (where a target is in one of the request's images, native
- * judges only) — about one {@link JudgmentState}. Every question in a request sees the same
- * state and is answered independently, so callers batch independent questions
- * into one call. The shape mirrors TypeSafe's System One API so the native
- * backend ({@link NativeJudge}) forwards requests verbatim, while the text
- * bridge ({@link TextJudge}) renders the same questions into keyword prompts
- * for an ordinary chat model.
+ * {@link BoxQuestion} (where a target is in one of the request's images) —
+ * about one {@link JudgmentState}. Every question sees the same state and is
+ * answered independently by the native judgment backend.
  */
 import type { ImageContent, Usage } from "../types";
 
@@ -161,19 +157,6 @@ export interface Judge {
 	/** Backend description for logs, e.g. `typesafe/jev-latest`. */
 	readonly label: string;
 	judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>>;
-}
-
-/** Thrown when a backend returned output that does not resolve to an answer for every question. */
-export class JudgmentParseError extends Error {
-	readonly questionId: string;
-	readonly output: string;
-
-	constructor(questionId: string, output: string, detail: string) {
-		super(`judgment "${questionId}": ${detail}: ${JSON.stringify(output)}`);
-		this.name = "JudgmentParseError";
-		this.questionId = questionId;
-		this.output = output;
-	}
 }
 
 /**

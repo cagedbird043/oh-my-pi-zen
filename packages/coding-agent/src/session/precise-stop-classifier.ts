@@ -95,9 +95,8 @@ export interface ClassifyPreciseStopDeps {
 	settings: Settings;
 	registry: ModelRegistry;
 	sessionId: string;
-	/** Active session model; last resort of the judge role chain. */
+	/** Active provider for restricted auxiliary requests. */
 	model?: Model;
-	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	/** Session ledger for the classification's billed attempts. */
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
@@ -243,7 +242,6 @@ export async function classifyPreciseStop(
 			registry: deps.registry,
 			sessionModel: deps.model,
 			sessionId: deps.sessionId,
-			metadataResolver: deps.metadataResolver,
 			purpose: "precise-stop",
 			onUsage: deps.onUsage,
 			telemetry: deps.telemetry,
