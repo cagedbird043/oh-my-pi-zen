@@ -1271,12 +1271,6 @@ describe("Settings", () => {
 		/** The first candidate becomes the role, the rest its fallback chain. */
 		const chainCase = (legacyPath: string, value: unknown, kind: "web" | "image", candidates: string[]) =>
 			[legacyPath, value, { [kind]: candidates[0] }, { [kind]: candidates.slice(1) }] as const;
-		const judgeCase = (legacyPath: string, local: string): LegacyMigrationCase => [
-			legacyPath,
-			local,
-			{ judge: "typesafe/jev-1.14.0" },
-			{ judge: [`local/${local}`, "@tiny", "@smol", "@default"] },
-		];
 		const cases: LegacyMigrationCase[] = [
 			chainCase(
 				"providers.webSearchOrder",
@@ -1313,9 +1307,10 @@ describe("Settings", () => {
 			),
 			["providers.tts", "local", { speech: "local/phonon-31m" }, { speech: [] }],
 			["providers.tts", "xai", { speech: "xai/grok-tts" }, { speech: [] }],
-			["providers.judgmentProvider", "llm", { judge: "@tiny" }, { judge: ["@smol", "@default"] }],
-			judgeCase("providers.autoThinkingModel", "qwen3-1.7b"),
-			judgeCase("providers.unexpectedStopModel", "gemma-3-1b"),
+			["providers.judgmentProvider", "typesafe", { judge: "typesafe/jev-1.14.0" }, { judge: [] }],
+			["providers.judgmentProvider", "llm", {}, {}],
+			["providers.autoThinkingModel", "qwen3-1.7b", {}, {}],
+			["providers.unexpectedStopModel", "gemma-3-1b", {}, {}],
 			["providers.tinyModel", "lfm2.5-230m", { tiny: "local/lfm2.5-230m" }, {}],
 			["providers.memoryModel", "lfm2-1.2b", { memory: "local/lfm2-1.2b" }, {}],
 			["tts.localModel", "phonon-31m", {}, {}],

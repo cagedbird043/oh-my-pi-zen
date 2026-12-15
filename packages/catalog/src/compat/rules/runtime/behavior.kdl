@@ -628,8 +628,5 @@ behavior {
 		model "opencode-zen/jev-1.13-free"
 		model "openrouter/typesafe/jev-1.14"
 		model "opencode-zen/jev-1.14"
-		model "@tiny"
-		model "@smol"
-		model "@default"
 	}
 }

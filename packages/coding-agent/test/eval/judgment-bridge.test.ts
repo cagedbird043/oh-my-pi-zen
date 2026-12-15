@@ -11,17 +11,9 @@ import { CostCapError, CostGate } from "../../src/session/cost-gate";
 import type { ToolSession } from "../../src/tools";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { asGlobalFetch } from "../helpers/fetch-mock";
+import { NATIVE_JUDGE, NATIVE_JUDGE_SELECTOR, nativeJudgeReply, stubNativeJudge } from "../helpers/native-judge";
 import { rejectionOf } from "../helpers/rejection";
-import {
-	assistant,
-	captureCompletions,
-	expectUpscaledImage,
-	IMAGE_ONE,
-	IMAGE_TWO,
-	makeModel,
-	trapImageSources,
-	withSaturatedEvalSlots,
-} from "../helpers/tcodingagen23";
+import { IMAGE_ONE, IMAGE_TWO, makeModel, trapImageSources, withSaturatedEvalSlots } from "../helpers/tcodingagen23";
 
 const SMOL = makeModel("p", "smol");
 const VISION = makeModel("p", "smol", { input: ["text", "image"] });
@@ -39,18 +31,23 @@ const JEV_IMAGE: ImageContent = {
 	mimeType: "image/png",
 };
 
-function makeSession(opts: { typesafe?: boolean; vision?: boolean; cwd?: string } = {}): ToolSession {
+function makeSession(opts: { typesafe?: boolean; native?: boolean; vision?: boolean; cwd?: string } = {}): ToolSession {
 	const settings = Settings.isolated({
 		"task.isolation.enabled": false,
-		modelRoles: { judge: opts.typesafe ? "typesafe/jev-preview" : "p/smol" },
+		modelRoles: { judge: opts.typesafe ? "typesafe/jev-preview" : opts.native ? NATIVE_JUDGE_SELECTOR : "p/smol" },
 		"retry.fallbackChains": { judge: ["p/smol"] },
 	});
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("p", "test-key");
 	if (opts.typesafe) authStorage.keys.setRuntime("typesafe", "ts-key");
+	if (opts.native) authStorage.keys.setRuntime(NATIVE_JUDGE.provider, "judge-key");
 	const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-bridge-models.yml");
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(
-		opts.typesafe ? [opts.vision ? JEV_VISION : JEV_PREVIEW, SMOL] : [opts.vision ? VISION : SMOL],
+		opts.typesafe
+			? [opts.vision ? JEV_VISION : JEV_PREVIEW, SMOL]
+			: opts.native
+				? [opts.vision ? { ...NATIVE_JUDGE, input: ["text", "image"] } : NATIVE_JUDGE, SMOL]
+				: [opts.vision ? VISION : SMOL],
 	);
 	return {
 		cwd: opts.cwd ?? process.cwd(),
@@ -60,7 +57,6 @@ function makeSession(opts: { typesafe?: boolean; vision?: boolean; cwd?: string 
 	} as unknown as ToolSession;
 }
 
-const reply = (text: string) => assistant({ text });
 const TESTS = { tests: { type: "bool", instructions: "Does the request mention tests?" } };
 const QUESTIONS = {
 	bucket: { type: "choice", instructions: "How hard is the request?", criteria: { trivial: "one-liner", hard: null } },
@@ -98,48 +94,37 @@ describe("eval judge() bridge", () => {
 	});
 
 	it("counts billed attempts against the session's cost cap and refuses at it", async () => {
-		const { spy } = captureCompletions("bucket: hard\ntests: yes\ntone: 2", 1.2);
+		const { fetch } = stubNativeJudge(() => nativeJudgeReply({ tests: { type: "noul", noul: 0.83 } }, 1.2));
 		const costGate = new CostGate(Settings.isolated({ "session.maxCost": 1 }), 0, () => {});
-		const session = { ...makeSession(), costGate } as ToolSession;
+		const session = { ...makeSession({ native: true }), costGate } as ToolSession;
 
-		await runEvalJudgment({ state: "first request", questions: QUESTIONS }, { session });
+		await runEvalJudgment({ state: "first request", questions: TESTS }, { session });
 		expect(costGate.spent).toBe(1.2);
 		expect(
-			await rejectionOf(runEvalJudgment({ state: "second request", questions: QUESTIONS }, { session })),
+			await rejectionOf(runEvalJudgment({ state: "second request", questions: TESTS }, { session })),
 		).toBeInstanceOf(CostCapError);
-		expect(spy).toHaveBeenCalledTimes(1);
+		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 
-	it("answers through the smol chat model and returns typed answers with the backend", async () => {
-		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("bucket: hard\ntests: yes\ntone: 2"));
-		const result = await runEvalJudgment(
-			{ state: { request: "please add tests for the parser" }, questions: QUESTIONS },
-			{ session: makeSession() },
-		);
-
-		expect(result.answers).toEqual({
-			bucket: { type: "choice", choice: "hard", probabilities: { trivial: 0, hard: 1 }, confidence: 1 },
-			tests: { type: "bool", bool: 1 },
-			tone: { type: "score", score: 2, probabilities: { "0": 0, "1": 0, "2": 1 }, confidence: 1 },
-		});
-		expect(result.model).toBe("p/smol");
-		expect(spy.mock.calls[0]?.[2]).toMatchObject({ disableReasoning: true, temperature: 0 });
+	it("rejects a chat-only role with a configuration error without making a request", async () => {
+		const chat = vi.spyOn(ai, "completeSimple");
+		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected fetch"));
+		const pending = runEvalJudgment({ state: "please add tests", questions: TESTS }, { session: makeSession() });
+		await expect(pending).rejects.toThrow(/p\/smol.*Configure the judge role/);
+		expect(chat).not.toHaveBeenCalled();
+		expect(fetch).not.toHaveBeenCalled();
 	});
 
 	it("returns the answer for an own __proto__ question id", async () => {
 		const questions = JSON.parse('{"__proto__":{"type":"bool","instructions":"Does the request mention tests?"}}');
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("__proto__: yes"));
-		const result = await runEvalJudgment({ state: "add tests", questions }, { session: makeSession() });
+		stubNativeJudge(() => nativeJudgeReply(JSON.parse('{"__proto__":{"type":"noul","noul":0.83}}')));
+		const result = await runEvalJudgment(
+			{ state: "add tests", questions },
+			{ session: makeSession({ native: true }) },
+		);
 
 		expect(Object.keys(result.answers)).toEqual(["__proto__"]);
-		expect(Object.getOwnPropertyDescriptor(result.answers, "__proto__")?.value).toEqual({ type: "bool", bool: 1 });
-	});
-
-	it("rejects when the chat model answers off-format", async () => {
-		vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("I cannot decide."));
-		await expect(runEvalJudgment({ state: "x", questions: TESTS }, { session: makeSession() })).rejects.toThrow(
-			'judgment "tests"',
-		);
+		expect(Object.getOwnPropertyDescriptor(result.answers, "__proto__")?.value).toEqual({ type: "bool", bool: 0.83 });
 	});
 
 	it("routes to the selected TypeSafe judge and forwards questions verbatim", async () => {
@@ -217,21 +202,25 @@ describe("eval judge() bridge", () => {
 		expect(fetch).not.toHaveBeenCalled();
 	});
 
-	it("passes local and embedded images to vision chat as real image blocks", async () => {
+	it("passes local and embedded images to a native judge as separate image parts", async () => {
 		using tempDir = TempDir.createSync("omp-eval-judge-image-");
 		await Bun.write(tempDir.join("local.png"), Buffer.from(IMAGE_ONE.data, "base64"));
 		const embeddedImage: ImageContent = { ...IMAGE_TWO, detail: "original" };
-		const { prompts } = captureCompletions("tests: yes");
+		const { requests } = stubNativeJudge(() => nativeJudgeReply({ tests: { type: "noul", noul: 0.83 } }));
 		const result = await runEvalJudgment(
 			{ state: "classify this request", questions: TESTS, images: ["local.png", embeddedImage] },
-			{ session: makeSession({ vision: true, cwd: tempDir.path() }) },
+			{ session: makeSession({ native: true, vision: true, cwd: tempDir.path() }) },
 		);
 
-		expect(result.answers.tests).toEqual({ type: "bool", bool: 1 });
-		const [local, embedded] = prompts[0]?.images ?? [];
-		await expectUpscaledImage([local], IMAGE_ONE);
-		await expectUpscaledImage([embedded], embeddedImage);
-		expect(embedded?.detail).toBe("original");
+		expect(result.answers.tests).toEqual({ type: "bool", bool: 0.83 });
+		expect(requests[0]?.state).toEqual([
+			"classify this request",
+			{ type: "image_url", image_url: { url: `data:${IMAGE_ONE.mimeType};base64,${IMAGE_ONE.data}` } },
+			{
+				type: "image_url",
+				image_url: { url: `data:${IMAGE_TWO.mimeType};base64,${IMAGE_TWO.data}`, detail: "auto" },
+			},
+		]);
 	});
 
 	it.each([
@@ -239,7 +228,7 @@ describe("eval judge() bridge", () => {
 			name: "no judge supports images",
 			vision: false,
 			images: [IMAGE_ONE],
-			error: "no compatible judge candidate supports images",
+			error: "no compatible native judge candidate supports images",
 		},
 		{
 			name: "a local image is malformed",
@@ -250,13 +239,13 @@ describe("eval judge() bridge", () => {
 	])("rejects without network calls when $name", async ({ vision, images, error }) => {
 		using tempDir = TempDir.createSync("omp-eval-judge-bad-image-");
 		await Bun.write(tempDir.join("broken.png"), "not an image");
-		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("tests: yes"));
+		const complete = vi.spyOn(ai, "completeSimple");
 		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network request"));
 
 		await expect(
 			runEvalJudgment(
 				{ state: "classify this request", questions: TESTS, images },
-				{ session: makeSession({ vision, cwd: tempDir.path() }) },
+				{ session: makeSession({ native: true, vision, cwd: tempDir.path() }) },
 			),
 		).rejects.toThrow(error);
 		expect(complete).not.toHaveBeenCalled();
@@ -294,10 +283,10 @@ describe("eval judge() bridge", () => {
 	});
 
 	it("keeps image-shaped judgment state as text when no attachments are supplied", async () => {
-		const { prompts } = captureCompletions("tests: yes");
-		await runEvalJudgment({ state: IMAGE_ONE, questions: TESTS }, { session: makeSession() });
-		expect(prompts[0]?.images).toEqual([]);
-		expect(prompts[0]?.prompt).toContain(IMAGE_ONE.data);
+		const { requests } = stubNativeJudge(() => nativeJudgeReply({ tests: { type: "noul", noul: 0.83 } }));
+		const state = { type: IMAGE_ONE.type, data: IMAGE_ONE.data, mimeType: IMAGE_ONE.mimeType };
+		await runEvalJudgment({ state, questions: TESTS }, { session: makeSession({ native: true }) });
+		expect(requests[0]?.state).toEqual(state);
 	});
 });
 
