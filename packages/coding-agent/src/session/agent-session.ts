@@ -3363,26 +3363,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			judge: (purpose, settingsOverride) => {
 				const judgeSettings = settingsOverride ?? this.settings;
 				if (!hasNativeJudge(judgeSettings, this.#modelRegistry, this.model)) return undefined;
-				const chainJudge = resolveJudge({
+				return resolveJudge({
 					settings: judgeSettings,
 					registry: this.#modelRegistry,
 					sessionModel: this.model,
 					sessionId: this.sessionId,
-					metadataResolver: provider => this.agent.metadataForProvider(provider),
 					purpose,
 					onUsage: journalJudgmentUsage(this.sessionManager),
 					telemetry: this.agent.telemetry,
 					cache: sharedJudgmentCache(),
 					costGate: this.#costGate,
 				});
-				return {
-					label: chainJudge.label,
-					judge: (request, options) =>
-						chainJudge.withCandidate((candidate, kind) => {
-							if (kind !== "native") throw new Error(`${purpose}: the judge role has no native backend`);
-							return candidate.judge(request, options);
-						}, options),
-				};
 			},
 		});
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
@@ -4857,7 +4848,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			registry: this.#modelRegistry,
 			sessionModel: this.model,
 			sessionId: this.sessionId,
-			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "ttsr",
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
@@ -4876,7 +4866,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			registry: this.#modelRegistry,
 			sessionModel: this.model,
 			sessionId: this.sessionId,
-			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "auto-graph",
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
@@ -14497,7 +14486,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			registry: this.#modelRegistry,
 			sessionModel: this.model,
 			sessionId: this.sessionId,
-			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "title-drift",
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,

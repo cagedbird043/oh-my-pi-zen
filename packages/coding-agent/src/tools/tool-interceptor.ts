@@ -293,8 +293,8 @@ export async function checkToolInterception(
 		);
 		for (const [index, { rule, suggestedTool }] of judged.entries()) {
 			const threshold = rule.threshold ?? JUDGED_RULE_THRESHOLD;
-			const probability = answers[`q${index}`]?.noul ?? 0;
-			if (probability >= threshold) {
+			const probability = answers[`q${index}`]?.noul;
+			if (probability !== undefined && probability >= threshold) {
 				return { block: true, message: rule.message, suggestedTool };
 			}
 		}
