@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [19.6.1-zen.2] - 2026-12-15
+
+### Fixed
+
+- `judge`、`judge_batch` 和自动判定仅使用原生判定后端，不再把聊天模型选中的标签当作 100% 的置信度。
+  Single, batch, and automatic judgments now require a native judgment backend instead of treating a chat model's label as 100% confidence.
+
 ## [19.6.1-zen.1] - 2026-12-14
 
 ### Changed
