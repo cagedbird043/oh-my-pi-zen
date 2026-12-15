@@ -18,7 +18,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { HindsightApi } from "@oh-my-pi/pi-coding-agent/hindsight/client";
 import { type HindsightConfig, loadHindsightConfig } from "@oh-my-pi/pi-coding-agent/hindsight/config";
 import { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
-import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import {
 	findPersistedRecall,
 	MEMORY_RECALL_CHANGES_MESSAGE_TYPE,
@@ -28,7 +27,6 @@ import type { MemoryPromptPreparation } from "@oh-my-pi/pi-coding-agent/memory-b
 import { mnemopiBackend } from "@oh-my-pi/pi-coding-agent/mnemopi/backend";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
-import { filterRelevantMemories } from "@oh-my-pi/pi-coding-agent/mnemopi/relevance";
 import {
 	getMnemopiScopedDbPaths,
 	getMnemopiSessionState,
@@ -40,7 +38,7 @@ import { clipRecallContent } from "@oh-my-pi/pi-mnemopi";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { ZERO_USAGE } from "./helpers/agent-session-9";
-import { judgeChain, memoryRelevanceJudge } from "./helpers/memory-relevance-judge";
+import { memoryRelevanceJudge } from "./helpers/memory-relevance-judge";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -63,7 +61,7 @@ function tempDir(): TempDir {
 /** What a process's session runs on, for tests of automatic recall's relevance filter. */
 interface ProcessOptions {
 	/** The judge-role chain the relevance filter asks. */
-	automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
+	automaticRecallJudge?: Judge;
 	/** Resolves the judge role, which decides whether `auto` filters. */
 	modelRegistry?: ModelRegistry;
 	/** The session's model. */
@@ -653,7 +651,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 				return unavailable.judge(request, options);
 			},
 		};
-		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: judgeChain(counted) });
+		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: counted });
 		const preparation = await live.beforeAgentStartPrompt(PROMPT);
 		expect(preparation?.context).toBeUndefined();
 		expect(preparation?.commit()).toBe(true);
@@ -735,7 +733,7 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 				return allowed.judge(request, options);
 			},
 		};
-		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: judgeChain(delayed) });
+		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: delayed });
 		const controller = new AbortController();
 		const preparation = live.beforeAgentStartPrompt(PROMPT, controller.signal);
 		await entered.promise;
@@ -746,35 +744,6 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 		result?.commit();
 		expect(recallEntryCount(live.session.sessionManager)).toBe(0);
 		expect(live.lastRecallSnippet).toBeUndefined();
-	});
-
-	it("asks an on-device judge one memory at a time", async () => {
-		const dir = await foreignStore(CURATED);
-		const local = memoryRelevanceJudge(() => "relevant", "local");
-		const live = startProcess(dir, newSession(dir), FILTERED, { automaticRecallJudge: local });
-		const { block } = await firstTurn(live);
-		expect(block).toContain("ops wiki");
-		expect(block).toContain(FOREIGN_FACT);
-		expect(local.requests.length).toBeGreaterThan(1);
-		expect(local.requests.every(questions => questions === 1)).toBe(true);
-	});
-
-	it("keeps what an on-device judge answered before the deadline", async () => {
-		const answering = memoryRelevanceJudge(() => "relevant", "local");
-		let requests = 0;
-		// The first memory is answered at once; the second outlives the deadline.
-		const slow: Judge = {
-			label: "slow",
-			judge: (request, options) => {
-				if (requests++ === 0) return answering.judge(request, options);
-				const { promise, reject } = Promise.withResolvers<never>();
-				options?.signal?.addEventListener("abort", () => reject(options.signal?.reason));
-				return promise;
-			},
-		};
-		const candidates = [{ content: "The deploy host is alpha-7." }, { content: CURATED }];
-		const kept = await filterRelevantMemories(PROMPT, candidates, judgeChain(slow, "local"), { timeoutMs: 50 });
-		expect(kept).toEqual([candidates[0]]);
 	});
 
 	describe("mnemopi.recallRelevance", () => {
@@ -807,7 +776,11 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 			const live = startProcess(
 				dir,
 				newSession(dir),
-				{ "mnemopi.recallRelevance": mode, modelRoles: { judge: judgeRole } },
+				{
+					"mnemopi.recallRelevance": mode,
+					modelRoles: { judge: judgeRole },
+					"retry.fallbackChains": { judge: [] },
+				},
 				{ automaticRecallJudge: judge, modelRegistry: judgeRegistry() },
 			);
 			const { block } = await firstTurn(live);
@@ -833,24 +806,11 @@ describe("Mnemopi automatic recall across sessions sharing a bank", () => {
 			expect(block).not.toContain("cooking class");
 			expect(judge.requests).toEqual([2]);
 		});
-
-		it("never asks a judge that is not native when auto", async () => {
-			const { dir } = await mixedStore();
-			const local = memoryRelevanceJudge(() => "relevant", "local");
-			const live = startProcess(
-				dir,
-				newSession(dir),
-				{ "mnemopi.recallRelevance": "auto", modelRoles: { judge: NATIVE_JUDGE } },
-				{ automaticRecallJudge: local, modelRegistry: judgeRegistry() },
-			);
-			expect((await firstTurn(live)).block).toBeUndefined();
-			expect(local.requests).toEqual([]);
-		});
 	});
 
 	it.each([
 		{ name: "an irrelevant verdict", judge: () => memoryRelevanceJudge(() => "irrelevant") },
-		{ name: "an unavailable judge", judge: () => judgeChain(unavailable) },
+		{ name: "an unavailable judge", judge: () => unavailable },
 	])("reports a memory updated in place on a resume regardless of $name", async ({ judge }) => {
 		const { dir, live, id, block, sessionFile } = await recalledTranscript("The deploy host is alpha-7.");
 		await live.editScopedMemory("update", id, { content: "The deploy host is beta-9." });

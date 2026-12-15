@@ -1,7 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -13,6 +12,7 @@ import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/une
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { NATIVE_JUDGE, NATIVE_JUDGE_SELECTOR, nativeJudgeReply, stubNativeJudge } from "./helpers/native-judge";
 
 type Mode = "none" | "mechanical" | "smart";
 
@@ -31,6 +31,7 @@ const cleanups: (() => Promise<void>)[] = [];
 const sharedAuthStorage = createInMemoryAuthStorage();
 sharedAuthStorage.keys.setRuntime("mock", "test-key");
 sharedAuthStorage.keys.setRuntime("anthropic", "test-key");
+sharedAuthStorage.keys.setRuntime(NATIVE_JUDGE.provider, "judge-key");
 const modelRegistry = new ModelRegistry(sharedAuthStorage);
 
 afterAll(() => sharedAuthStorage.close());
@@ -77,7 +78,9 @@ function createHarness(
 	const tempDir = TempDir.createSync("pi-unexpected-stop-guard-");
 	const mock = createMockModel({ responses });
 	const getAvailable = modelRegistry.getAvailable.bind(modelRegistry);
-	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => (kind === "all" ? [mock] : getAvailable(kind)));
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind =>
+		kind === "all" ? [mock, NATIVE_JUDGE] : getAvailable(kind),
+	);
 	const modelSelector = `${mock.provider}/${mock.id}`;
 	const settings = Settings.isolated({
 		"compaction.enabled": lengthRecovery,
@@ -87,7 +90,7 @@ function createHarness(
 		"todo.eager": "default",
 		"todo.reminders": false,
 		...(mode ? { "features.unexpectedStopDetection": mode } : {}),
-		modelRoles: { default: modelSelector, judge: modelSelector },
+		modelRoles: { default: modelSelector, judge: NATIVE_JUDGE_SELECTOR },
 		"retry.fallbackChains": { judge: [] },
 	});
 	const tools = [recordTool as AgentTool];
@@ -139,19 +142,9 @@ const reminderCount = (session: AgentSession) =>
 			message.role === "developer" && JSON.stringify(message.content).includes("You said you would continue"),
 	).length;
 
-/** Spies the judge model call (classifier and prompt rendering stay real); returns rendered judge prompts. */
-function stubJudgeVerdict(verdict: "YES" | "NO"): string[] {
-	const judgePrompts: string[] = [];
-	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
-		const rendered = JSON.stringify(context);
-		const isStopJudgment = rendered.includes("<message>");
-		if (isStopJudgment) judgePrompts.push(rendered);
-		return {
-			stopReason: "stop",
-			content: [{ type: "text", text: isStopJudgment ? verdict : "unrelated" }],
-		} as never;
-	});
-	return judgePrompts;
+/** The classifier and request encoding stay real; only the native response is stubbed. */
+function stubJudgeVerdict(noul: number) {
+	return stubNativeJudge(() => nativeJudgeReply({ stopped: { type: "noul", noul } })).requests;
 }
 
 async function waitForCall(spy: Mock<(...args: never[]) => unknown>): Promise<void> {
@@ -341,29 +334,27 @@ describe("AgentSession unexpected stop guard", () => {
 	])(
 		"judges each text-only stop against the request, the second following %s",
 		async (_case, send, request, notRequest) => {
-			const judgePrompts = stubJudgeVerdict("NO");
+			const judgments = stubJudgeVerdict(0.1);
 			const { session, mock } = await run(
 				[textStop(OPTIONS_ANSWER), textStop("Both are ready. If you want, I will apply one next.")],
 				"smart",
 				COMPARE_REQUEST,
 			);
 			// The first stop is judged against the typed request, and a complete answer ends the turn.
-			expect(judgePrompts[0]).toContain("<request>");
-			expect(judgePrompts[0]).toContain(COMPARE_REQUEST);
-			expect(judgePrompts[0]).toContain("If you want it, I will start by finding where the flag is set.");
+			expect(judgments[0]?.state).toEqual({ request: COMPARE_REQUEST, message: OPTIONS_ANSWER });
 			expect(mock.calls).toHaveLength(1);
 			expect(reminderCount(session)).toBe(0);
 			await send(session);
 			await session.waitForIdle();
 
-			expect(judgePrompts).toHaveLength(2);
-			expect(judgePrompts[1]).toContain(request);
-			expect(judgePrompts[1]).not.toContain(notRequest);
+			expect(judgments).toHaveLength(2);
+			expect(JSON.stringify(judgments[1]?.state)).toContain(request);
+			expect(JSON.stringify(judgments[1]?.state)).not.toContain(notRequest);
 		},
 	);
 
 	it("continues a premature stop once and ends on the nudged no-op reply", async () => {
-		const judgePrompts = stubJudgeVerdict("YES");
+		const judgments = stubJudgeVerdict(0.9);
 		const { session, mock } = await run(
 			[
 				textStop("Found the bug in the parser. Let me run the tests now."),
@@ -373,7 +364,7 @@ describe("AgentSession unexpected stop guard", () => {
 			"smart",
 		);
 
-		expect(judgePrompts).toHaveLength(1);
+		expect(judgments).toHaveLength(1);
 		expect(mock.calls).toHaveLength(2);
 		expect(reminderCount(session)).toBe(1);
 		expect(assistantText(session)).not.toContain("unreachable third turn");
