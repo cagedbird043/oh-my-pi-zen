@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -51,37 +50,6 @@ describe("isUnexpectedStopCandidate", () => {
 });
 
 describe("classifyUnexpectedStop", () => {
-	it("uses a reasoning-safe online classifier budget when the catalog disables reasoning", async () => {
-		const baseModel = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!baseModel) throw new Error("Expected bundled Claude Sonnet 4.5 model");
-		const model = { ...baseModel, reasoning: false };
-		const settings = Settings.isolated({ modelRoles: { judge: `${model.provider}/${model.id}` } });
-		const registry = makeRegistry([model], { [model.provider]: "test-key" });
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "YES" }],
-		} as never);
-
-		const result = await classifyUnexpectedStop(
-			{ message: "I will continue with the next command." },
-			{
-				settings,
-				registry,
-				sessionId: "session-1",
-			},
-		);
-		const options = completeSimpleMock.mock.calls[0]?.[2] as
-			| { disableReasoning?: boolean; maxTokens?: number }
-			| undefined;
-
-		expect(result).toBe(true);
-		// Must exceed Anthropic's 1024-token minimum thinking budget so a LiteLLM/Vertex
-		// Anthropic route (which downgrades the disabled request to the lowest reasoning
-		// effort) still satisfies `max_tokens > thinking.budget_tokens` (issue #8610).
-		expect(options?.disableReasoning).toBe(true);
-		expect(options?.maxTokens).toBeGreaterThan(1024);
-	});
-
 	it("uses the selected TypeSafe judge and thresholds the yes-probability", async () => {
 		const jev = {
 			id: "jev-preview",

@@ -4036,28 +4036,8 @@ export class Settings {
 				rolesChanged = true;
 			}
 
-			const legacyJudgmentProvider = legacy(providerSettings, "judgmentProvider", "providers.judgmentProvider");
-			const legacyAutoThinkingModel = legacy(providerSettings, "autoThinkingModel", "providers.autoThinkingModel");
-			const legacyUnexpectedStopModel = legacy(
-				providerSettings,
-				"unexpectedStopModel",
-				"providers.unexpectedStopModel",
-			);
-			const nonDefaultJudge =
-				(typeof legacyJudgmentProvider === "string" && legacyJudgmentProvider !== "auto") ||
-				(typeof legacyAutoThinkingModel === "string" && legacyAutoThinkingModel !== "online") ||
-				(typeof legacyUnexpectedStopModel === "string" && legacyUnexpectedStopModel !== "online");
-			if (nonDefaultJudge) {
-				const judgeCandidates: string[] = [];
-				if (legacyJudgmentProvider !== "llm") judgeCandidates.push("typesafe/jev-1.14.0");
-				if (typeof legacyAutoThinkingModel === "string" && legacyAutoThinkingModel !== "online") {
-					judgeCandidates.push(`local/${legacyAutoThinkingModel}`);
-				}
-				if (typeof legacyUnexpectedStopModel === "string" && legacyUnexpectedStopModel !== "online") {
-					judgeCandidates.push(`local/${legacyUnexpectedStopModel}`);
-				}
-				judgeCandidates.push("@tiny", "@smol", "@default");
-				setRoleChain("judge", dedupe(judgeCandidates));
+			if (legacy(providerSettings, "judgmentProvider", "providers.judgmentProvider") === "typesafe") {
+				setRoleChain("judge", ["typesafe/jev-1.14.0"]);
 			}
 
 			const prependLocalRole = (role: "tiny" | "memory", model: unknown): void => {
