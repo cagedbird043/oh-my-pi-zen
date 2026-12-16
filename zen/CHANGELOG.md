@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [19.7.0-zen.1] - 2026-12-16
+
+### Changed
+
+- 跟进上游 19.7.0。
+  Updated to upstream 19.7.0.
+- 切换或清除模型预设只影响当前会话，恢复时沿用该选择。配置中的 `modelPreset` 只决定新会话的默认预设。
+  Switching or clearing a model preset stays with the current session across resumes. The `modelPreset` setting keeps its value for new sessions.
+
 ## [19.6.1-zen.2] - 2026-12-15
 
 ### Fixed
