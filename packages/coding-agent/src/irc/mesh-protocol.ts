@@ -86,21 +86,32 @@ export function lineReader(onMessage: (message: unknown) => void): (chunk: Uint8
 	};
 }
 
-/** A remote mesh address: `<pid>` (its main agent) or `<pid>/<id>`. */
+/** An instance on this machine or across one OpenSSH connection. */
 export interface PeerAddress {
+	host?: string;
 	pid: number;
 	/** Agent id inside that instance; undefined means its main agent. */
 	id?: string;
 }
 
-/** Parse `<pid>` / `<pid>/<id>`; undefined for a local id. */
+/** Numeric authorities already name local instances. Reserve agent://all and agent://peers. */
+export function isMeshHost(host: string): boolean {
+	return host !== "all" && host !== "peers" && !/^\d+$/.test(host) && /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/.test(host);
+}
+
+/** Parse `[host/]<pid>[/<id>]`; undefined for a local agent id. */
 export function parsePeerAddress(address: string): PeerAddress | undefined {
-	const match = /^(\d+)(?:\/([A-Za-z0-9_.-]+))?$/.exec(address);
+	const match = /^(?:((?!\d+\/)[^/]+)\/)?(\d+)(?:\/([A-Za-z0-9_.-]+))?$/.exec(address);
 	if (!match) return undefined;
-	return { pid: Number(match[1]), ...(match[2] ? { id: match[2] } : {}) };
+	const [, host, rawPid, id] = match;
+	const pid = Number(rawPid);
+	if ((host && !isMeshHost(host)) || !Number.isSafeInteger(pid) || pid < 1 || id === "." || id === "..")
+		return undefined;
+	return { pid, ...(host ? { host } : {}), ...(id ? { id } : {}) };
 }
 
 /** Text form of a {@link PeerAddress}, as used for `IrcMessage.from`/`to`. */
 export function formatPeerAddress(address: PeerAddress): string {
-	return address.id ? `${address.pid}/${address.id}` : String(address.pid);
+	const instance = address.host ? `${address.host}/${address.pid}` : String(address.pid);
+	return address.id ? `${instance}/${address.id}` : instance;
 }

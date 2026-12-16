@@ -160,6 +160,8 @@ export class RemoteAgentLifecycle
 export class RemoteIrcBus
 	extends remoteClass<IrcBusProtocol>()({
 		send: "call",
+		sshPeers: "call",
+		onPeerLeave: "callSync",
 		sentSince: "callSync",
 		unansweredSends: "callSync",
 		lastMessageAt: "callSync",

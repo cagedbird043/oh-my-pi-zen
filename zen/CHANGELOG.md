@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [19.7.0-zen.2] - 2026-12-16
+
+### Added
+
+- 通过免密 SSH 与其他机器上的 OMP 双向通信。读取 `agent://<host>/peers?all` 查看实例，写入 `agent://<host>/<pid>` 发消息，接收端可直接回复。
+  Message OMP instances over passwordless SSH. Read `agent://<host>/peers?all` to discover peers and write `agent://<host>/<pid>` to send a message. Replies use the same connection.
+
 ## [19.7.0-zen.1] - 2026-12-16
 
 ### Changed
