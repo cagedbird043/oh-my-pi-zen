@@ -38,7 +38,7 @@ export function isSessionIrcEnabled(session: SessionIdentity & Pick<ToolSession,
 /** Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply. */
 export async function executeSend(
 	deps: { registry: AgentRegistryApi; senderId: string; sessionFileHint?: string | null },
-	params: { to: string; message: string; progress?: boolean; remote?: boolean },
+	params: { to: string; message: string; progress?: boolean; remote?: boolean; signal?: AbortSignal },
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const { registry, senderId, sessionFileHint } = deps;
 	const to = params.to.trim();
@@ -69,14 +69,17 @@ export async function executeSend(
 	const bus = IrcBus.global();
 	const receipts = await Promise.all(
 		targets.map(target =>
-			bus.send({
-				from: senderId,
-				to: target,
-				body: message,
-				localOnly: !params.remote,
-				...(isBroadcast ? { broadcast: true } : {}),
-				...(params.progress ? { progress: true } : {}),
-			}),
+			bus.send(
+				{
+					from: senderId,
+					to: target,
+					body: message,
+					localOnly: !params.remote,
+					...(isBroadcast ? { broadcast: true } : {}),
+					...(params.progress ? { progress: true } : {}),
+				},
+				params.signal,
+			),
 		),
 	);
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed");
@@ -99,7 +102,8 @@ export async function executeSend(
 		const receipt = receipts[0]!;
 		const recipient = registry.get(to);
 		const unavailable =
-			!recipient || recipient.status === "aborted" || (!recipient.session && !IrcBus.global().hasReceiver(to));
+			!params.remote &&
+			(!recipient || recipient.status === "aborted" || (!recipient.session && !IrcBus.global().hasReceiver(to)));
 		text =
 			receipt.outcome === "failed"
 				? `Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()

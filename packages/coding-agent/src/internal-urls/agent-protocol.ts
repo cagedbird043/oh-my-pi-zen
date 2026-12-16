@@ -30,7 +30,7 @@ import { ensurePersistedRoster, sessionFileBelongsToRoot } from "../registry/per
 import { IrcBus } from "../irc/bus";
 import { executeSend, isSessionIrcEnabled, isSubagentToolSession } from "../irc/messaging";
 import { agentMesh } from "../irc/mesh";
-import { formatPeerAddress, type MeshPeer, type PeerAddress } from "../irc/mesh-protocol";
+import { formatPeerAddress, isMeshHost, type MeshPeer, parsePeerAddress, type PeerAddress } from "../irc/mesh-protocol";
 import type { AgentKindModelChange, AgentModelChange, AgentSessionHandle } from "../session/agent-session-handle";
 import { discoverAgents, getAgent } from "../task/discovery";
 import {
@@ -86,14 +86,24 @@ function pidTarget(url: InternalUrl): PidTarget | undefined {
 	return { address: { pid, ...(id ? { id } : {}) }, segments, local: pid === process.pid };
 }
 
+/** Only writes interpret a numeric path as an SSH recipient. Reads keep JSON array indices. */
+function messageTarget(url: InternalUrl): PidTarget | undefined {
+	const host = url.rawHost || url.hostname;
+	if (!/^\/\d/.test(url.pathname) || !isMeshHost(host)) return pidTarget(url);
+	const address = parsePeerAddress(host + (url.rawPathname ?? url.pathname));
+	if (!address?.host) throw new Error("Use agent://<ssh-host>/<pid>[/<id>] for SSH messages.");
+	if (address.id === MAIN_AGENT_ID) delete address.id;
+	return { address, segments: [], local: false };
+}
+
 /**
  * One roster entry per instance: `- agent://<pid> (<status>): <title>`, then
  * what that instance advertises of its cwd, session and last activity.
  */
-function peerLines(peers: MeshPeer[], now: number): string {
+function peerLines(peers: MeshPeer[], now: number, host?: string): string {
 	return peers
 		.map(peer => {
-			const head = `- agent://${peer.pid} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`;
+			const head = `- agent://${formatPeerAddress({ host, pid: peer.pid })} (${peer.status})${peer.title ? `: ${peer.title}` : ""}`;
 			const details: string[] = [];
 			if (peer.cwd) details.push(`cwd ${peer.cwd}`);
 			if (peer.sessionFile) details.push(`session ${peer.sessionFile}`);
@@ -122,11 +132,14 @@ function peerJson(peer: MeshPeer) {
 }
 
 /** {@link peerLines} under one heading per project, `own` first. */
-function peersByProject(peers: MeshPeer[], own: string | undefined, now: number): string {
+function peersByProject(peers: MeshPeer[], own: string | undefined, now: number, host?: string): string {
 	const groups = [...Map.groupBy(peers, peer => peer.project)];
 	groups.sort(([a], [b]) => Number(b === own) - Number(a === own) || a.localeCompare(b));
 	return groups
-		.map(([project, group]) => `## ${project}${project === own ? " (this project)" : ""}\n${peerLines(group, now)}`)
+		.map(
+			([project, group]) =>
+				`## ${project}${project === own ? " (this project)" : ""}\n${peerLines(group, now, host)}`,
+		)
 		.join("\n\n");
 }
 
@@ -408,12 +421,9 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		if (!registry || !senderId || session.enableIrc === false) {
 			throw new Error("Peer messaging is unavailable in this session.");
 		}
-		const pid = cfgTaskCrossInstance.get(session.settings) ? pidTarget(url) : undefined;
-		const named = pid
-			? pid.local
-				? (pid.address.id ?? MAIN_AGENT_ID)
-				: formatPeerAddress(pid.address)
-			: url.rawHost || url.hostname;
+		const host = url.rawHost || url.hostname;
+		const pid = cfgTaskCrossInstance.get(session.settings) ? messageTarget(url) : undefined;
+		const named = pid ? (pid.local ? (pid.address.id ?? MAIN_AGENT_ID) : formatPeerAddress(pid.address)) : host;
 		if (!named) throw new Error("agent:// URL requires a recipient: agent://<id>");
 		const segments = pid?.segments ?? url.pathname.split("/").filter(Boolean).map(decodeSegment);
 		const [field] = segments;
@@ -454,6 +464,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
+		context?.signal?.throwIfAborted();
 		// A spawn waiting for a slot (or still opening its session) has a job but
 		// no live session yet: hold the message for its run to take on start. An
 		// agent run elsewhere never gets one; its bus receiver takes the message.
@@ -471,7 +482,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		const result = await executeSend(
 			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
-			{ to, message: content, progress, remote },
+			{ to, message: content, progress, remote, signal: pid?.address.host ? context?.signal : undefined },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
 		const message = result.details;
@@ -496,6 +507,16 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const crossInstance = crossInstanceEnabled(context);
 		if (crossInstance && outputId === "peers") return this.#resolvePeers(url);
 		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		// Preserve /peers JSON extraction for a local agent with the same name.
+		if (
+			crossInstance &&
+			isMeshHost(outputId) &&
+			(url.rawPathname ?? url.pathname) === "/peers" &&
+			(url.searchParams.has("all") || !registry.get(outputId))
+		) {
+			if (context?.session?.enableIrc === false) throw new Error("Peer messaging is unavailable in this session.");
+			return this.#resolvePeers(url, outputId, context?.signal);
+		}
 		const pid = crossInstance ? pidTarget(url) : undefined;
 		if (pid && !pid.local) return this.#resolvePeer(url, pid);
 		return this.#resolveOutput(url, {
@@ -510,36 +531,44 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	 * Roster of the other omp instances: this project's, or every project's with
 	 * `?all`. `?json` lists them as a JSON array of {@link peerJson} instead.
 	 */
-	#resolvePeers(url: InternalUrl): InternalResource {
+	async #resolvePeers(url: InternalUrl, host?: string, signal?: AbortSignal): Promise<InternalResource> {
 		const mesh = agentMesh();
-		const all = url.searchParams.has("all");
-		const peers = mesh?.peers({ allProjects: all }) ?? [];
+		const all = !!host || url.searchParams.has("all");
+		const peers = host ? await IrcBus.global().sshPeers(host, signal) : (mesh?.peers({ allProjects: all }) ?? []);
+		const notes = [host ? `SSH host: ${host}` : `This instance: ${process.pid}`];
 		if (url.searchParams.has("json")) {
-			const content = `${JSON.stringify(peers.map(peerJson), null, 2)}\n`;
+			const rows = peers.map(peer => (host ? { host, ...peerJson(peer) } : peerJson(peer)));
+			const content = `${JSON.stringify(rows, null, 2)}\n`;
 			return {
 				url: url.href,
 				content,
 				contentType: "application/json",
 				size: Buffer.byteLength(content, "utf-8"),
-				notes: [`This instance: ${process.pid}`],
+				notes,
 				shape: "value",
 			};
 		}
 		const allHint = "agent://peers?all lists every project's.";
 		let content: string;
 		if (peers.length === 0) {
-			content = all ? "No other omp instances.\n" : `No other omp instances in this project; ${allHint}\n`;
+			content = host
+				? `No omp instances on ${host}.\n`
+				: all
+					? "No other omp instances.\n"
+					: `No other omp instances in this project; ${allHint}\n`;
 		} else {
 			const now = Date.now();
-			const list = all ? peersByProject(peers, mesh?.project, now) : peerLines(peers, now);
-			content = `${list}\n\nRead agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent; agent://peers?json lists the same as JSON.${all ? "" : ` ${allHint}`}\n`;
+			const list = all ? peersByProject(peers, host ? undefined : mesh?.project, now, host) : peerLines(peers, now);
+			content = host
+				? `${list}\n\nWrite agent://${host}/<pid>[/<id>] to message a main agent or subagent. Read agent://${host}/peers?json for subagent IDs.\n`
+				: `${list}\n\nRead agent://<pid>/<id> for a subagent's output; write agent://<pid> to message its main agent; agent://peers?json lists the same as JSON.${all ? "" : ` ${allHint}`}\n`;
 		}
 		return {
 			url: url.href,
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
-			notes: [`This instance: ${process.pid}`],
+			notes,
 			shape: "document",
 		};
 	}
