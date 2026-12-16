@@ -8,8 +8,6 @@ import {
 } from "@oh-my-pi/pi-agent-core";
 import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
-import { agentMesh } from "../irc/mesh";
-import { parsePeerAddress } from "../irc/mesh-protocol";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
 import waitElapsedTemplate from "../prompts/tools/wait-elapsed.md" with { type: "text" };
 import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text" };
@@ -147,6 +145,8 @@ interface BlockedOnCaller {
 interface PendingReplies {
 	/** Agents asked that can still answer: running, holding the question for a turn of its own, or that promised a reply and have something to wake them, and not blocked on the caller or the user; plus the caller's live parent (see {@link liveParent}). */
 	from: string[];
+	hasLivePeer?: boolean;
+	disconnected?: string[];
 	/** The caller's live parent, when it is in these lists without having been asked. */
 	parent?: string;
 	/** Agents asked that cannot answer before the caller acts: they wait on it (see `AgentAwaits.blockedVia`). */
@@ -179,11 +179,14 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stalled: [], stopped: [], elsewhere: [] };
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
 	const asked = new Set<string>();
-	const mesh = agentMesh();
-	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
+	for (const { to, sentAt, promised, livePeer } of IrcBus.global().unansweredSends(senderId, since)) {
 		asked.add(to);
-		const peer = mesh && parsePeerAddress(to);
-		if (mesh && peer && !registry.get(to) && mesh.peer(peer.pid)) {
+		if (livePeer === false) {
+			(replies.disconnected ??= []).push(to);
+			continue;
+		}
+		if (livePeer) {
+			replies.hasLivePeer = true;
 			// Another instance's agent: its state is not visible here, so a live instance can still answer.
 			replies.from.push(to);
 			continue;
@@ -270,6 +273,9 @@ function noReplyText(replies: PendingReplies): string {
 	}
 	if (replies.onUser.length > 0) {
 		return `${idList(replies.onUser)} is waiting on the user and cannot reply until they answer. Go on without the answer; its reply, if it comes, arrives as a message.`;
+	}
+	if (replies.disconnected) {
+		return `Lost contact with ${idList(replies.disconnected)} after delivery. Work may still be running; check before resending.`;
 	}
 	if (replies.stopped.length > 0) {
 		return `${idList(replies.stopped)} finished its turn without replying. Ask again, or finish without the answer.`;
@@ -504,7 +510,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					...replies.stopped,
 					...replies.elsewhere,
 				].some(id => id !== replies.parent);
-				const news = signal?.aborted || askedStuck || replies.stalled.length > 0;
+				const news = signal?.aborted || askedStuck || !!replies.disconnected || replies.stalled.length > 0;
 				// Jobs whose rows are gone read as missing; say where their results went.
 				const gone = (manager?.getEvictedJobs({ ownerId: senderId }) ?? [])
 					.filter(record => callStartedAt - record.evictedAt < RECENTLY_EVICTED_MS)
@@ -602,6 +608,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			};
 			unsubscribers.push(messaging.registry.awaits.onChange(checkReplies));
 			unsubscribers.push(messaging.registry.onChange(checkReplies));
+			if (initialReplies?.hasLivePeer) unsubscribers.push(IrcBus.global().onPeerLeave(checkReplies));
 			for (const id of asked) {
 				const session = messaging.registry.get(id)?.session;
 				if (!session) continue;
