@@ -61,6 +61,7 @@ import {
 import type * as JsProcessEntry from "./eval/js/process-entry";
 import type { WorkerInbound as JsWorkerInbound, WorkerOutbound as JsWorkerOutbound } from "./eval/js/worker-protocol";
 import { DAEMON_WORKER_ARG } from "./daemon/protocol";
+import type * as MeshStdio from "./irc/mesh-stdio";
 import { MNEMOPI_EMBED_WORKER_ARG } from "./mnemopi/embed-protocol";
 import { listenForPerfWindows } from "./perf/thread-listener";
 import { prepareAcpTerminalAuthArgs } from "./modes/acp/terminal-auth";
@@ -634,6 +635,11 @@ export async function runCli(argv: string[]): Promise<void> {
 			process.stderr.write(`Error: unknown worker selector: ${workerSelector}\n`);
 			process.exitCode = 1;
 		}
+		return;
+	}
+	if (workerSelector === "--ssh-agent-mesh") {
+		const { serveMeshStdio }: typeof MeshStdio = require("./irc/mesh-stdio");
+		await serveMeshStdio();
 		return;
 	}
 
