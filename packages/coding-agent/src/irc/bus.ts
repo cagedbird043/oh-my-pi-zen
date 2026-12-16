@@ -15,7 +15,7 @@ import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { CustomMessage } from "../session/messages";
 import { agentMesh } from "./mesh";
-import { parsePeerAddress } from "./mesh-protocol";
+import { type MeshPeer, parsePeerAddress } from "./mesh-protocol";
 
 interface IrcWaiter {
 	filter: IrcWaitFilter;
@@ -70,6 +70,8 @@ function excerptOf(body: string): string {
 export interface UnansweredSend {
 	/** The agent asked. */
 	to: string;
+	/** Set for mesh recipients: can the other instance still reply over this route? */
+	livePeer?: boolean;
 	/** When the latest unanswered message to it went out. */
 	sentAt: number;
 	/** The agent asked sent progress since: it promised a later reply. */
@@ -86,7 +88,9 @@ export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { localOnly?: boolean };
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
 	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
-	send(msg: IrcSend): Promise<IrcDeliveryReceipt>;
+	send(msg: IrcSend, signal?: AbortSignal): Promise<IrcDeliveryReceipt>;
+	sshPeers(host: string, signal?: AbortSignal): Promise<MeshPeer[]>;
+	onPeerLeave(listener: () => void): () => void;
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
@@ -200,12 +204,12 @@ export class IrcBus implements IrcBusApi {
 	 * `wait`/`inbox` and inflate unread counts. Only a failed live hand-off
 	 * is buffered for the recipient to drain later.
 	 */
-	async send({ localOnly, ...msg }: IrcSend): Promise<IrcDeliveryReceipt> {
+	async send({ localOnly, ...msg }: IrcSend, signal?: AbortSignal): Promise<IrcDeliveryReceipt> {
 		const message: IrcMessage = { ...msg, id: Snowflake.next(), ts: Date.now() };
 		// Taken before delivery: a reply sent while this message is still being
 		// delivered must still order after it.
 		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq, excerpt: excerptOf(message.body) };
-		const receipt = await this.#deliver(message, { localOnly });
+		const receipt = await this.#deliver(message, localOnly, signal);
 		if (receipt.outcome !== "failed") {
 			if (message.progress) {
 				this.#record(this.#lastProgress, message.from, message.to, mark);
@@ -218,6 +222,19 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 		return receipt;
+	}
+
+	async sshPeers(host: string, signal?: AbortSignal): Promise<MeshPeer[]> {
+		const mesh = agentMesh();
+		if (!mesh)
+			throw new Error("SSH agent messaging requires an interactive or RPC session with task.crossInstance enabled.");
+		return mesh.sshPeers(host, signal);
+	}
+
+	onPeerLeave(listener: () => void): () => void {
+		const mesh = agentMesh();
+		if (!mesh) throw new Error("Agent mesh is not connected.");
+		return mesh.onPeerLeave(listener);
 	}
 
 	attachReceiver(agentId: string, receive: IrcReceiver): () => void {
@@ -299,6 +316,8 @@ export class IrcBus implements IrcBusApi {
 			const promised = after(this.#lastProgress);
 			if (after(this.#lastReply) || (!promised && after(this.#lastJobReply))) continue;
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised, ask: sent.excerpt };
+			const peer = parsePeerAddress(to);
+			if (peer && !this.#registry.get(to)) row.livePeer = !!agentMesh()?.peer(peer.pid, peer.host);
 			const promise = promised ? this.#lastProgress.get(to)?.get(from)?.excerpt : undefined;
 			if (promise !== undefined) row.promise = promise;
 			unanswered.push(row);
@@ -315,14 +334,14 @@ export class IrcBus implements IrcBusApi {
 		return this.#lastReply.get(from)?.get(to)?.ts;
 	}
 
-	async #deliver(message: IrcMessage, options: { localOnly?: boolean }): Promise<IrcDeliveryReceipt> {
+	async #deliver(message: IrcMessage, localOnly?: boolean, signal?: AbortSignal): Promise<IrcDeliveryReceipt> {
 		const ref = this.#registry.get(message.to);
-		const mesh = ref || options.localOnly ? undefined : agentMesh();
+		const mesh = ref || localOnly ? undefined : agentMesh();
 		const peer = mesh && parsePeerAddress(message.to);
-		if (mesh && peer && peer.pid !== process.pid) {
+		if (mesh && peer && (peer.host || peer.pid !== process.pid)) {
 			// Another omp instance (any project): the mesh forwards it, and the
 			// recipient's own bus decides how it lands.
-			return mesh.send(peer, message.from, message.body, message.progress);
+			return mesh.send(peer, message, signal);
 		}
 		if (!ref) {
 			return {
