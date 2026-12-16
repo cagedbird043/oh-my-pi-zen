@@ -8,6 +8,7 @@ packages/coding-agent/test/update-cli.test.ts
 packages/coding-agent/test/collab
 packages/collab-web/test
 zen/collab-relay/relay.test.ts
+packages/coding-agent/test/irc/ssh-mesh.test.ts
 packages/tui/test/markdown/stream.test.ts
 packages/coding-agent/test/tools/agent-desktop.test.ts
 packages/coding-agent/test/zen-changelog.test.ts
