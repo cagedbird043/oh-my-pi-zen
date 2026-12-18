@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [19.8.11-zen.1] - 2026-12-23
+
+### Changed
+
+- 跟进上游 19.8.11。通过 Stencil Cloud 使用 Grok Imagine 生图时，支持指定画幅和最多五张参考图。
+  Updated to upstream 19.8.11. Grok Imagine on Stencil Cloud now supports aspect ratios and up to five reference images.
+
+## [19.8.8-zen.1] - 2026-12-22
+
+### Changed
+
+- 跟进上游 19.8.8。
+  Updated to upstream 19.8.8.
+- 默认使用上游的会话级模型预设。`/models` 的角色和思考强度调整也只影响当前会话；要跨会话保存，请设置 `modelRoleStorage: global`。
+  Model presets now use upstream session storage by default. Role and effort edits in `/models` stay in the current session; set `modelRoleStorage: global` to persist them across sessions.
+
+## [19.8.6-zen.1] - 2026-12-20
+
+### Changed
+
+- 跟进上游 19.8.6。
+  Updated to upstream 19.8.6.
+
+## [19.8.2-zen.1] - 2026-12-18
+
+### Changed
+
+- 跟进上游 19.8.2。
+  Updated to upstream 19.8.2.
+
 ## [19.7.0-zen.2] - 2026-12-16
 
 ### Added
