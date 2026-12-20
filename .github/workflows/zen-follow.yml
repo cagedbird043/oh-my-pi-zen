@@ -39,6 +39,8 @@ jobs:
               fetch-depth: 0
               ssh-key: ${{ secrets.ZEN_DEPLOY_KEY }}
          - uses: oven-sh/setup-bun@v2
+           with:
+              bun-version: 1.4.5
 
          - name: Select next upstream tag
            id: select
@@ -99,12 +101,18 @@ jobs:
               tar -xzf "$tmp/$tarball" -C "$tmp" package/pi_natives.linux-x64.node
               cp "$tmp/package/pi_natives.linux-x64.node" packages/natives/native/
 
-         - name: Check
-           if: steps.ready.outputs.ready == 'true'
-           run: bun run check:ts
          - name: Zen tests
            if: steps.ready.outputs.ready == 'true'
            run: bun scripts/zen/run-tests.ts
+
+         # Use upstream's type checker after running the relay tests on the pinned runtime.
+         - uses: oven-sh/setup-bun@v2
+           if: steps.ready.outputs.ready == 'true'
+           with:
+              bun-version-file: .bun-version
+         - name: Check
+           if: steps.ready.outputs.ready == 'true'
+           run: bun run check:ts
 
          - name: Push zen/main
            if: steps.ready.outputs.ready == 'true'
