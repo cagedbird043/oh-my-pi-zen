@@ -29,6 +29,8 @@ jobs:
       steps:
          - uses: actions/checkout@v4
          - uses: oven-sh/setup-bun@v2
+           with:
+              bun-version: 1.4.5
          - name: Restore bun store
            uses: actions/cache@v4
            with:
@@ -131,6 +133,8 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/ci/pi_natives.dll -Destination $env:WINDOWS_ADDON
          - uses: oven-sh/setup-bun@v2
+           with:
+              bun-version: 1.4.5
          - name: Smoke-test the Windows addon in Bun
            shell: pwsh
            run: >-
@@ -149,6 +153,8 @@ jobs:
       steps:
          - uses: actions/checkout@v4
          - uses: oven-sh/setup-bun@v2
+           with:
+              bun-version: 1.4.5
          - uses: actions/setup-node@v4
            with:
               node-version: '24'
