@@ -39,6 +39,8 @@ jobs:
               fetch-depth: 0
               ssh-key: ${{ secrets.ZEN_DEPLOY_KEY }}
          - uses: oven-sh/setup-bun@v2
+           with:
+              bun-version: 1.4.5
 
          - name: Select next upstream tag
            id: select
