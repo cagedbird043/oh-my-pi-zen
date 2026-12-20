@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [19.8.6-zen.1] - 2026-12-20
+
+### Changed
+
+- 跟进上游 19.8.6。
+  Updated to upstream 19.8.6.
+
 ## [19.8.2-zen.1] - 2026-12-18
 
 ### Changed
