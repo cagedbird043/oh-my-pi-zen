@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [19.8.8-zen.1] - 2026-12-22
+
+### Changed
+
+- 跟进上游 19.8.8。
+  Updated to upstream 19.8.8.
+- 默认使用上游的会话级模型预设。`/models` 的角色和思考强度调整也只影响当前会话；要跨会话保存，请设置 `modelRoleStorage: global`。
+  Model presets now use upstream session storage by default. Role and effort edits in `/models` stay in the current session; set `modelRoleStorage: global` to persist them across sessions.
+
 ## [19.8.6-zen.1] - 2026-12-20
 
 ### Changed
