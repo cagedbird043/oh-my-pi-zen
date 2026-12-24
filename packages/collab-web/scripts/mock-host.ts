@@ -37,7 +37,7 @@ const STEP_INTERVAL_MS = 40;
 const TICK_INTERVAL_MS = 2_000;
 const AGENTS_SNAPSHOT_EVERY = 5;
 
-const port = parsePortFlag(Bun.argv.slice(2), "mock-host", 1);
+const port = parsePortFlag(Bun.argv.slice(2), "mock-host", 0);
 const relay = startLocalRelay(port);
 const roomId = generateRoomId();
 const rawKey = generateRoomKey();
