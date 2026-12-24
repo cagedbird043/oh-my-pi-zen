@@ -35,7 +35,7 @@ const snapshot = {
 	entries: Array.from({ length: 96 }, (_, i): SessionEntry => ({
 		type: "message",
 		id: `e${i}`,
-		parentId: null,
+		parentId: i === 0 ? null : `e${i - 1}`,
 		timestamp: "2026-06-20T00:00:00Z",
 		message: { role: "user", content: "x".repeat(16 * 1024), timestamp: 0 },
 	})),

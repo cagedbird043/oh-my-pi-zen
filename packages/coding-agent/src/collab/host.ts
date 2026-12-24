@@ -36,6 +36,8 @@ import { describeFallbackApplied } from "../session/retry-fallback-reason";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
+import { GuestCommandRunner } from "./guest-commands";
+import { answerGuestQuery } from "./guest-queries";
 import { collabDisplayName } from "./display-name";
 import {
 	type AgentSnapshot,
@@ -180,6 +182,17 @@ function linkToWireAncestors<E extends StoredSessionEntry>(
 	return { ...entry, parentId, activeLeafId };
 }
 
+/** What makes a room: chosen ahead when a guest must learn its link before it opens. */
+export interface CollabRoomSecrets {
+	readonly rawKey: Uint8Array;
+	readonly writeToken: Uint8Array;
+	readonly roomId: string;
+}
+
+export function createRoomSecrets(): CollabRoomSecrets {
+	return { rawKey: generateRoomKey(), writeToken: generateWriteToken(), roomId: generateRoomId() };
+}
+
 /**
  * The queue key one subagent's progress frames share: its agent id, which is unique where index and parent tool
  * call are not (eval `agent()` and workpool spawns all report index 0 with no parent call). Undefined for an
@@ -305,7 +318,15 @@ export class CollabHost {
 	 * yet, and after a shed, when the peer leaves the participant list but is
 	 * still owed a resync error.
 	 */
-	#peers = new Map<number, { name: string; canWrite: boolean }>();
+	#peers = new Map<
+		number,
+		{ name: string; canWrite: boolean; commands?: boolean; queries?: Map<number, AbortController> }
+	>();
+	#joined = false;
+	#relayUrl = "";
+	#commandRunner: GuestCommandRunner | undefined;
+	/** Installed when the first guest that lists commands joins. */
+	#commandsUnsubscribe: (() => void) | undefined;
 	/**
 	 * Never reset, including across a room recreation: ids must not be reissued, or
 	 * a late `ui-response` carrying an old id would settle an unrelated new request.
@@ -363,6 +384,21 @@ export class CollabHost {
 	/** Session this room mirrors; fixed at `start()`. */
 	get sessionId(): string {
 		return this.#sessionId;
+	}
+
+	get relayUrl(): string {
+		return this.#relayUrl;
+	}
+
+	/** Whether a guest who may drive the session is connected. */
+	get hasWriter(): boolean {
+		for (const peer of this.#peers.values()) if (peer.canWrite) return true;
+		return false;
+	}
+
+	/** Whether any guest ever joined; the room's links are then in use. */
+	get joined(): boolean {
+		return this.#joined;
 	}
 
 	get stopped(): boolean {
@@ -546,11 +582,10 @@ export class CollabHost {
 		}
 	}
 
-	async start(relayUrl: string, webUrl = ""): Promise<void> {
+	async start(relayUrl: string, webUrl = "", room = createRoomSecrets()): Promise<void> {
 		if (this.ending) throw new CollabHostStoppedError("collab host already stopped");
-		const rawKey = generateRoomKey();
-		const writeToken = generateWriteToken();
-		const roomId = generateRoomId();
+		const { rawKey, writeToken, roomId } = room;
+		this.#relayUrl = relayUrl;
 		this.#writeToken = writeToken;
 		this.#link = formatCollabLink(relayUrl, roomId, rawKey, writeToken);
 		this.#webLink = formatCollabWebLink(relayUrl, roomId, rawKey, writeToken, webUrl);
@@ -680,6 +715,7 @@ export class CollabHost {
 			// guest state promptly (debounce + JSON diff dedupe).
 			this.#scheduleStateBroadcast();
 		};
+		this.#ctx.sessionManager.onLeafMoved = () => this.#scheduleStateBroadcast();
 		this.#updateStatusSegment();
 
 		// Publish to the local host registry only after the relay connection
@@ -718,16 +754,17 @@ export class CollabHost {
 	 * Broadcast a goodbye, detach all taps, withdraw the registry entry, and
 	 * close the socket. Resolves once the room is fully gone — including a
 	 * teardown the room started on its own after a fatal relay close — so a
-	 * successor can safely reuse this instance's registry endpoint.
+	 * successor can safely reuse this instance's registry endpoint. `next`, a link to that successor, goes to
+	 * writable guests only.
 	 */
-	async stop(reason: string): Promise<void> {
+	async stop(reason: string, next?: string): Promise<void> {
 		if (this.#teardownDone) return this.#teardownDone;
 		if (this.#stopped) return;
-		this.#stopDone ??= this.#runStop(reason);
+		this.#stopDone ??= this.#runStop(reason, next);
 		return this.#stopDone;
 	}
 
-	async #runStop(reason: string): Promise<void> {
+	async #runStop(reason: string, next: string | undefined): Promise<void> {
 		this.#stopping = true;
 		// Leave the public slot at once: `/collab` must not re-print, and `/join`
 		// must not see as hosting, a room that already refuses frames.
@@ -739,6 +776,11 @@ export class CollabHost {
 			socket.discardPendingSends();
 			// Sealing is asynchronous; without the flush the goodbye would still be
 			// in the send chain when #teardown closes the socket and drops it.
+			if (next) {
+				for (const [peerId, peer] of this.#peers) {
+					if (peer.canWrite) socket.send({ t: "bye", reason, next }, peerId);
+				}
+			}
 			socket.send({ t: "bye", reason });
 			await socket.flush();
 		}
@@ -767,10 +809,13 @@ export class CollabHost {
 				.catch(err => logger.warn("Collab host registry withdrawal failed", { error: String(err) }));
 		}
 		this.#ctx.sessionManager.onEntryAppended = undefined;
+		this.#ctx.sessionManager.onLeafMoved = undefined;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
 		for (const unsubscribe of this.#busUnsubscribers) unsubscribe();
 		this.#busUnsubscribers = [];
+		this.#commandsUnsubscribe?.();
+		this.#commandsUnsubscribe = undefined;
 		this.#registryUnsubscribe?.();
 		this.#registryUnsubscribe = undefined;
 		clearTimeout(this.#stateDebounce ?? undefined);
@@ -962,6 +1007,19 @@ export class CollabHost {
 				if (this.#rejectWhileStarting("interrupting", fromPeer)) break;
 				this.#handleDeliverQueue(fromPeer);
 				break;
+			case "command":
+				if (this.#rejectWhileStarting("running commands", fromPeer)) {
+					this.#send({ t: "command-end", reqId: frame.reqId, error: "The host is not ready yet." }, fromPeer);
+					break;
+				}
+				this.#handleCommand(frame, fromPeer);
+				break;
+			case "query":
+				this.#handleQuery(frame, fromPeer);
+				break;
+			case "query-cancel":
+				this.#peers.get(fromPeer)?.queries?.get(frame.reqId)?.abort();
+				break;
 			case "agent-cmd":
 				if (this.#rejectWhileStarting("agent control", fromPeer)) break;
 				this.#handleAgentCmd(frame.cmd, frame.agentId, frame.text, fromPeer);
@@ -1034,7 +1092,11 @@ export class CollabHost {
 		const canWrite = this.#verifyWriteToken(writeToken);
 		const firstPeer = this.#peers.size === 0;
 		const registered = this.#peers.get(fromPeer);
-		this.#peers.set(fromPeer, { name: cleanName, canWrite });
+		this.#peers.set(fromPeer, {
+			name: cleanName,
+			canWrite,
+			commands: canWrite && capabilities?.commands === true ? true : undefined,
+		});
 
 		const socket = this.#socket;
 		if (!socket) return;
@@ -1061,6 +1123,7 @@ export class CollabHost {
 			snapshotStart: page?.start,
 			compression,
 			readOnly: canWrite ? undefined : true,
+			queries: true,
 		});
 		// Welcome, chunks and replayed asks are one queue entry: up to
 		// MAX_PENDING_UI_REQUESTS asks would exceed the peer's share on their own.
@@ -1080,6 +1143,7 @@ export class CollabHost {
 		// may predate this welcome; with no other peer to keep current, the welcome
 		// becomes the baseline.
 		if (firstPeer) this.#lastStateJson = JSON.stringify(state);
+		this.#joined = true;
 		if (canWrite) {
 			for (const pending of replayed) pending.recipients.add(fromPeer);
 		} else {
@@ -1091,6 +1155,7 @@ export class CollabHost {
 			`${cleanName} joined the collab session${canWrite ? "" : " (read-only)"}`,
 			"collab",
 		);
+		if (this.#peers.get(fromPeer)?.commands) void this.#sendCommands(fromPeer);
 		this.#updateStatusSegment();
 		this.#scheduleStateBroadcast();
 	}
@@ -1321,6 +1386,76 @@ export class CollabHost {
 		);
 	}
 
+	#handleQuery({ reqId, query }: Extract<CollabFrame, { t: "query" }>, fromPeer: number): void {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer) return;
+		const abort = new AbortController();
+		const running = (peer.queries ??= new Map());
+		running.set(reqId, abort);
+		const reply = (frame: CollabFrame): void => {
+			if (this.#peers.get(fromPeer) === peer) this.#send(frame, fromPeer);
+			else abort.abort();
+		};
+		answerGuestQuery(this.#ctx, query, {
+			canWrite: peer.canWrite,
+			signal: abort.signal,
+			delta: text => reply({ t: "query-delta", reqId, text }),
+		})
+			.then(
+				(result): CollabFrame => ({ t: "query-result", reqId, result }),
+				(error: unknown): CollabFrame => ({
+					t: "query-result",
+					reqId,
+					error: error instanceof Error ? error.message : String(error),
+				}),
+			)
+			.then(answer => {
+				running.delete(reqId);
+				reply(answer);
+			});
+	}
+
+	#handleCommand(frame: Extract<CollabFrame, { t: "command" }>, fromPeer: number): void {
+		const peer = this.#peers.get(fromPeer);
+		if (!peer?.canWrite) {
+			this.#rejectReadOnly("running commands", fromPeer);
+			return;
+		}
+		// Relay ids are reissued: replies go only to the guest that asked, never to a successor on its id.
+		const reply = (reply: CollabFrame): void => {
+			if (this.#peers.get(fromPeer) === peer) this.#send(reply, fromPeer);
+		};
+		this.#commandRunner ??= new GuestCommandRunner(this.#ctx);
+		void this.#commandRunner.run(
+			{ reqId: frame.reqId, text: frame.text, images: frame.images, followUp: frame.followUp === true },
+			{
+				send: reply,
+				prompt: (text, images, followUp) => {
+					if (this.#guestTrafficAllowed() && this.#peers.get(fromPeer) === peer)
+						this.#handlePrompt(text, images, followUp, fromPeer);
+				},
+				fail: message => reply({ t: "error", message }),
+			},
+		);
+	}
+
+	/** Send the command list to `toPeer`, or to every guest that lists commands. */
+	async #sendCommands(toPeer?: number): Promise<void> {
+		this.#commandRunner ??= new GuestCommandRunner(this.#ctx);
+		this.#commandsUnsubscribe ??= this.#ctx.session.subscribeCommandMetadataChanged(() => {
+			void this.#sendCommands();
+		});
+		try {
+			const commands = await this.#commandRunner.list();
+			for (const [peerId, peer] of this.#peers) {
+				if (peer.commands && (toPeer === undefined || peerId === toPeer))
+					this.#send({ t: "commands", commands }, peerId);
+			}
+		} catch (error) {
+			logger.warn("collab: could not list commands for guests", { error: String(error) });
+		}
+	}
+
 	#handleAbort(fromPeer: number): void {
 		const peer = this.#peers.get(fromPeer);
 		if (!peer?.canWrite) {
@@ -1459,6 +1594,12 @@ export class CollabHost {
 		}, RESYNC_RETRY_MS);
 	}
 
+	/** The leaf as guests hold it: the nearest replicated entry at or above it. */
+	#wireLeafId(): string | null {
+		const { sessionManager } = this.#ctx;
+		return wireAncestorId(sessionManager.getLeafId(), id => sessionManager.getEntry(id));
+	}
+
 	#buildState(): CollabSessionState {
 		const session = this.#ctx.session;
 		// Context numbers come from the status line's facts so guests render exactly
@@ -1474,6 +1615,7 @@ export class CollabHost {
 			cwd: this.#ctx.sessionManager.getCwd(),
 			model: session.model,
 			thinkingLevel: session.thinkingLevel,
+			leafId: this.#wireLeafId(),
 			contextUsage: {
 				tokens: context.tokens,
 				contextWindow: context.window,

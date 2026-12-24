@@ -1403,6 +1403,8 @@ export class SessionManager {
 	 * in-memory (pre-blob-externalization) entry, so inline images survive.
 	 */
 	onEntryAppended?: (entry: SessionEntry) => void;
+	/** Called after `/tree`-style navigation moved the leaf without appending an entry. */
+	onLeafMoved?: () => void;
 
 	#turnBudgetTotal: number | null = null;
 	#turnBudgetHard = false;
@@ -5428,12 +5430,14 @@ export class SessionManager {
 		if (!this.#index.has(branchFromId)) throw new Error(`Entry ${branchFromId} not found`);
 		this.#branchNavigationRevision++;
 		this.#setLeaf(branchFromId);
+		this.onLeafMoved?.();
 	}
 
 	/** Reset the leaf to null so the next append creates a new root entry. */
 	resetLeaf(): void {
 		this.#branchNavigationRevision++;
 		this.#setLeaf(null);
+		this.onLeafMoved?.();
 	}
 
 	/**
