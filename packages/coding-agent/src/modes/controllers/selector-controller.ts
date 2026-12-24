@@ -1,5 +1,5 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -2094,6 +2094,25 @@ export class SelectorController {
 		return this.#openHistoryPicker(treeSize(tree) >= SLOW_TREE_PICKER_ENTRIES, () =>
 			this.#mountTreeSelector(tree, realLeafId),
 		);
+	}
+
+	/** See {@link InteractiveModeContext.rewindForGuest}. */
+	async rewindForGuest(entryId: string): Promise<{ draft: string; images: ImageContent[] }> {
+		const { composer } = this.ctx;
+		const mine = {
+			richText: composer.richText(),
+			images: composer.pendingImages.slice(),
+			links: composer.pendingImageLinks.slice(),
+		};
+		const entry = this.ctx.sessionManager.getEntry(entryId);
+		const leaf = this.ctx.sessionManager.getLeafId();
+		await this.#rewindTo(entryId, {});
+		const moved = this.ctx.sessionManager.getLeafId() !== leaf;
+		// Only a rewound prompt replaces the composer's draft.
+		if (!moved || !entry || !isTranscriptEntry(entry) || !isUserRequestEntry(entry)) return { draft: "", images: [] };
+		const taken = { draft: composer.text(), images: composer.pendingImages.slice() };
+		composer.setRichText(mine.richText, mine.images, mine.links);
+		return taken;
 	}
 
 	#mountTreeSelector(tree: readonly SessionTreeNode[], realLeafId: string | null): void {

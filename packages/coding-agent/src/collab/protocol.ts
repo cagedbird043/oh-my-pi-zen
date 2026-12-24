@@ -10,6 +10,8 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type {
 	BusChannel,
+	CollabCommandHostFrame,
+	CollabQueryHostFrame,
 	CollabUiRequest,
 	GuestFrame,
 	Participant,
@@ -84,6 +86,8 @@ export type CollabFrame =
 			compression?: "deflate";
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/** The host answers `query` frames. */
+			queries?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Splits a large
@@ -117,9 +121,12 @@ export type CollabFrame =
 			file?: TranscriptFileIdentity;
 			history?: TranscriptHistoryPage;
 	  }
-	| { t: "bye"; reason: string }
+	/** `next`: the room that carries a writable guest on into the session the host switched to. */
+	| { t: "bye"; reason: string; next?: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
-	| { t: "error"; message: string; resync?: true };
+	| { t: "error"; message: string; resync?: true }
+	| CollabCommandHostFrame
+	| CollabQueryHostFrame;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Pre-serialized frames: the host bounds replicated payloads by serializing

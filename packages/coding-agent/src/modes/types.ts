@@ -1120,6 +1120,8 @@ export interface InteractiveModeContext {
 	showUserMessageSelector(options?: RewindOpen): Promise<void>;
 	showCopySelector(): Promise<void>;
 	showTreeSelector(): Promise<void>;
+	/** `/tree`'s move for a collab guest: a rewound prompt comes back to the guest, not into this composer. */
+	rewindForGuest(entryId: string): Promise<{ draft: string; images: ImageContent[] }>;
 	/** Open the `/effort` picker over the levels the current model accepts. */
 	showThinkingSelector(): void;
 	showSessionSelector(source?: ForeignSessionSource): void;

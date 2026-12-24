@@ -58,6 +58,8 @@ export function makeHostContext(snapshot: Snapshot, seen: HostObservations): Int
 			// (image stripping) and retains it behind a lazy batch. Sharing one object
 			// would hide both.
 			snapshotForReplication: () => structuredClone(snapshot),
+			getLeafId: () => null,
+			getEntry: () => undefined,
 			onEntryAppended: undefined,
 		},
 		session: {

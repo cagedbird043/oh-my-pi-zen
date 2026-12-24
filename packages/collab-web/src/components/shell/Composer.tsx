@@ -1,9 +1,13 @@
-import type { CollabUiRequest } from "@oh-my-pi/pi-wire";
-import { SendHorizontal, Square } from "lucide-react";
-import type { KeyboardEvent, ReactNode, RefObject } from "react";
-import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
+import type { CollabCommandInfo, CollabUiRequest, ImageContent } from "@oh-my-pi/pi-wire";
+import { ImagePlus, ListPlus, SendHorizontal, Square, X } from "lucide-react";
+import type { ClipboardEvent, DragEvent, KeyboardEvent, ReactNode, RefObject } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { attachImages, imageFiles } from "../../lib/attachments";
 import type { ConnectionPhase, GuestClient } from "../../lib/client";
+import { type OpenPanel, panelFor, withPanelCommands } from "../../lib/panels";
+import { completeSlash, type SlashCompletion } from "../../lib/slash-complete";
 import { AskOptions } from "./AskOptions";
+import { SLASH_LIST_ID, SlashPalette } from "./SlashPalette";
 
 export interface ComposerProps {
 	client: GuestClient;
@@ -15,6 +19,17 @@ export interface ComposerProps {
 	working: boolean;
 	/** Prompts queued behind the running turn. */
 	queuedMessageCount: number;
+	/** Slash commands the host runs for this guest; null when it runs none. */
+	commands?: readonly CollabCommandInfo[] | null;
+	/** Opens the panel that answers a picker command here; absent when the host answers no queries. */
+	onOpenPanel?(panel: OpenPanel): void;
+	/** Text to take over, e.g. a request the history panel rewound; each new object replaces the draft once. */
+	draft?: ComposerDraft | null;
+}
+
+export interface ComposerDraft {
+	text: string;
+	images: readonly ImageContent[];
 }
 
 /** Textarea metrics: line-height 20px + 8px vertical padding × 2 (kept in sync with shell.css). */
@@ -125,6 +140,9 @@ export const Composer = memo(function Composer({
 	uiRequest,
 	working,
 	queuedMessageCount,
+	commands: hostCommands = null,
+	onOpenPanel,
+	draft = null,
 }: ComposerProps): ReactNode {
 	const [text, setText] = useState("");
 	const taRef = useRef<HTMLTextAreaElement | null>(null);
@@ -134,24 +152,128 @@ export const Composer = memo(function Composer({
 	const canPrompt = live && !readOnly;
 	const busy = working;
 	const queued = queuedMessageCount;
-	const canSend = canPrompt && text.trim().length > 0;
+	const [images, setImages] = useState<readonly ImageContent[]>([]);
+	const [attachError, setAttachError] = useState<string | null>(null);
+	const [dropping, setDropping] = useState(false);
+	/** Row picked with the arrow keys; null while the first row is only a suggestion. */
+	const [picked, setPicked] = useState<number | null>(null);
+	/** Draft whose palette Esc closed; typing on opens it again. */
+	const [closedFor, setClosedFor] = useState<string | null>(null);
+	const fileRef = useRef<HTMLInputElement | null>(null);
+	/** Attach operations run in order, so two quick pastes never overwrite each other. */
+	const attachChain = useRef<Promise<readonly ImageContent[]>>(Promise.resolve([]));
+	const canSend = canPrompt && (text.trim().length > 0 || images.length > 0);
+
+	const commands = useMemo(
+		() => (hostCommands && onOpenPanel ? withPanelCommands(hostCommands) : hostCommands),
+		[hostCommands, onOpenPanel],
+	);
+	const completions = useMemo(
+		() => (commands && canPrompt && text.startsWith("/") ? completeSlash(text, commands) : null),
+		[commands, canPrompt, text],
+	);
+	const paletteOpen = completions !== null && completions.items.length > 0 && closedFor !== text;
+	const activeRow = paletteOpen ? Math.min(picked ?? 0, completions.items.length - 1) : 0;
 
 	useLayoutEffect(() => {
 		autosize(taRef.current);
 	}, [text, uiRequest?.reqId]);
 
-	const send = useCallback((): void => {
+	const edit = (next: string): void => {
+		setText(next);
+		setPicked(null);
+	};
+
+	const setAttachments = (next: readonly ImageContent[]): void => {
+		attachChain.current = Promise.resolve(next);
+		setImages(next);
+	};
+
+	useEffect(() => {
+		if (!draft) return;
+		setText(draft.text);
+		setPicked(null);
+		attachChain.current = Promise.resolve(draft.images);
+		setImages(draft.images);
+		taRef.current?.focus();
+	}, [draft]);
+
+	const attach = (files: readonly File[]): void => {
+		if (files.length === 0 || !canPrompt) return;
+		setAttachError(null);
+		const chain = attachChain.current.then(async current => {
+			try {
+				return await attachImages(current, files);
+			} catch (error) {
+				setAttachError(error instanceof Error ? error.message : String(error));
+				return current;
+			}
+		});
+		attachChain.current = chain;
+		void chain.then(next => {
+			// Sent or edited meanwhile: that newer list stands.
+			if (attachChain.current === chain) setImages(next);
+		});
+	};
+
+	const send = (followUp = false): void => {
+		if (!canSend) return;
 		const trimmed = text.trim();
-		if (!trimmed || !live || readOnly) return;
-		client.sendPrompt(trimmed);
-		setText("");
-	}, [client, live, readOnly, text]);
+		const options = followUp ? { followUp } : undefined;
+		const panel = onOpenPanel && images.length === 0 ? panelFor(trimmed) : undefined;
+		if (panel) onOpenPanel?.(panel);
+		else if (commands && trimmed.startsWith("/")) client.sendCommand(trimmed, images, options);
+		else client.sendPrompt(trimmed, images, options);
+		edit("");
+		setAttachments([]);
+		setAttachError(null);
+	};
+
+	const accept = (item: SlashCompletion): void => {
+		edit(item.insert);
+		// A finished invocation needs no further rows; Enter now runs it.
+		if (!item.insert.endsWith(" ")) setClosedFor(item.insert);
+		taRef.current?.focus();
+	};
 
 	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
+		const composing = e.nativeEvent.isComposing || composingRef.current;
+		if (paletteOpen && !composing) {
+			const { items, exact } = completions;
+			if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+				e.preventDefault();
+				setPicked((activeRow + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
+				return;
+			}
+			if (e.key === "Escape") {
+				e.preventDefault();
+				setClosedFor(text);
+				return;
+			}
+			const enter = e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey;
+			if ((e.key === "Tab" && !e.shiftKey) || (enter && (picked !== null || !exact))) {
+				e.preventDefault();
+				accept(items[activeRow]!);
+				return;
+			}
+		}
 		if (shouldSubmitOnEnter(e, composingRef.current)) {
 			e.preventDefault();
-			send();
+			send(e.ctrlKey || e.metaKey);
 		}
+	};
+
+	const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>): void => {
+		const files = imageFiles(e.clipboardData);
+		if (files.length === 0) return;
+		e.preventDefault();
+		attach(files);
+	};
+
+	const onDrop = (e: DragEvent<HTMLDivElement>): void => {
+		e.preventDefault();
+		setDropping(false);
+		attach(imageFiles(e.dataTransfer));
 	};
 
 	if (uiRequest && canPrompt) {
@@ -188,21 +310,59 @@ export const Composer = memo(function Composer({
 	}
 
 	return (
-		<div className="sh-composer">
+		<div
+			className={dropping ? "sh-composer sh-composer-drop" : "sh-composer"}
+			onDragOver={e => {
+				if (!canPrompt || !e.dataTransfer.types.includes("Files")) return;
+				e.preventDefault();
+				setDropping(true);
+			}}
+			onDragLeave={() => setDropping(false)}
+			onDrop={onDrop}
+		>
+			{paletteOpen && <SlashPalette items={completions.items} active={activeRow} onPick={accept} />}
+			{attachError && (
+				<div className="sh-attach-error" role="alert">
+					{attachError}
+				</div>
+			)}
+			{images.length > 0 && (
+				<div className="sh-attachments">
+					{images.map((image, index) => (
+						<div key={index} className="sh-attachment">
+							<img src={`data:${image.mimeType};base64,${image.data}`} alt={`attachment ${index + 1}`} />
+							<button
+								type="button"
+								onClick={() => setAttachments(images.filter((_, at) => at !== index))}
+								aria-label={`remove attachment ${index + 1}`}
+							>
+								<X size={12} />
+							</button>
+						</div>
+					))}
+				</div>
+			)}
 			<div className="sh-composer-inner">
 				<textarea
 					ref={taRef}
 					className="sh-composer-input"
 					value={text}
-					onChange={e => setText(e.target.value)}
+					onChange={e => edit(e.target.value)}
 					onKeyDown={onKeyDown}
+					onPaste={onPaste}
+					role="combobox"
+					aria-expanded={paletteOpen}
+					aria-controls={SLASH_LIST_ID}
+					aria-activedescendant={paletteOpen ? `${SLASH_LIST_ID}-${activeRow}` : undefined}
 					onCompositionStart={onCompositionStart}
 					onCompositionEnd={onCompositionEnd}
 					placeholder={
 						readOnly
 							? "Read-only session — watching only"
 							: live
-								? "Prompt the host agent…"
+								? commands
+									? "Prompt, or / for commands…"
+									: "Prompt the host agent…"
 								: "Waiting for the session…"
 					}
 					disabled={!canPrompt}
@@ -226,12 +386,47 @@ export const Composer = memo(function Composer({
 							<Square size={11} /> <span className="sh-btn-label">Stop</span>
 						</button>
 					)}
+					{canPrompt && (
+						<>
+							<input
+								ref={fileRef}
+								type="file"
+								accept="image/*"
+								multiple
+								hidden
+								onChange={e => {
+									attach([...(e.target.files ?? [])]);
+									e.target.value = "";
+								}}
+							/>
+							<button
+								type="button"
+								className="sh-btn sh-btn-icon"
+								onClick={() => fileRef.current?.click()}
+								title="attach images (paste and drop work too)"
+								aria-label="attach images"
+							>
+								<ImagePlus size={15} />
+							</button>
+						</>
+					)}
+					{busy && canSend && (
+						<button
+							type="button"
+							className="sh-btn"
+							onClick={() => send(true)}
+							title="queue until the current turn ends (Ctrl+Enter)"
+							aria-label="queue message"
+						>
+							<ListPlus size={13} /> <span className="sh-btn-label">Queue</span>
+						</button>
+					)}
 					<button
 						type="button"
 						className="sh-btn sh-btn-primary"
-						onClick={send}
+						onClick={() => send()}
 						disabled={!canSend}
-						title="send (Enter)"
+						title={busy ? "send now, steering the current turn (Enter)" : "send (Enter)"}
 					>
 						<SendHorizontal size={12} /> <span className="sh-btn-label">Send</span>
 					</button>

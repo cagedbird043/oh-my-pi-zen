@@ -11,6 +11,8 @@
  * JSON boundary and every `switch` keeps a tolerant `default:` branch.
  */
 
+import type { CollabCommandGuestFrame, CollabCommandHostFrame } from "./collab-commands";
+import type { CollabQueryGuestFrame, CollabQueryHostFrame } from "./collab-queries";
 import type { RichTextPart } from "./rich-text";
 import type { TspTapeCommand } from "./tsp";
 
@@ -254,6 +256,8 @@ export interface SessionState {
 	cwd: string;
 	model?: WireModel;
 	thinkingLevel?: string;
+	/** The entry the next one follows, null before the first; absent from hosts that predate it. */
+	leafId?: string | null;
 	contextUsage?: ContextUsage;
 	participants: Participant[];
 	isAborting?: boolean;
@@ -401,6 +405,8 @@ export interface TranscriptFileIdentity {
 export interface CollabCapabilities {
 	tail?: boolean;
 	compression?: "deflate"[];
+	/** The guest can list and run host slash commands (see `collab-commands.ts`). */
+	commands?: boolean;
 }
 
 export interface TranscriptHistoryRequest {
@@ -452,7 +458,9 @@ export type GuestFrame =
 			atRecordStart?: true;
 			file?: TranscriptFileIdentity;
 			history?: TranscriptHistoryRequest;
-	  };
+	  }
+	| CollabCommandGuestFrame
+	| CollabQueryGuestFrame;
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
 export type BusChannel = "task:subagent:progress" | "task:subagent:lifecycle";
@@ -476,6 +484,8 @@ export type HostFrame =
 			compression?: "deflate";
 			/** True when this peer joined through a read-only (view) link. */
 			readOnly?: boolean;
+			/** The host answers `query` frames (see `collab-queries.ts`). */
+			queries?: true;
 	  }
 	/**
 	 * Targeted snapshot fragment delivered after `welcome`. Hosts split the
@@ -506,9 +516,12 @@ export type HostFrame =
 			file?: TranscriptFileIdentity;
 			history?: TranscriptHistoryPage;
 	  }
-	| { t: "bye"; reason: string }
+	/** `next`: a link to the room that carries this guest on; the host opens it shortly. */
+	| { t: "bye"; reason: string; next?: string }
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
-	| { t: "error"; message: string; resync?: true };
+	| { t: "error"; message: string; resync?: true }
+	| CollabCommandHostFrame
+	| CollabQueryHostFrame;
 
 export type WireFrame = GuestFrame | HostFrame;
 
@@ -777,6 +790,8 @@ export type RelayControlToHost = { t: "peer-joined" | "peer-left"; peer: number 
 export type RelayControlToGuest = { t: "room-closed" };
 export type RelayControlMessage = RelayControlToHost | RelayControlToGuest;
 
+export * from "./collab-commands";
+export * from "./collab-queries";
 export * from "./rich-text";
 export * from "./shell-trace";
 export * from "./shell-viz";

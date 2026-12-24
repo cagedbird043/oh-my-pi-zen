@@ -54,7 +54,14 @@ import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { AppFrame } from "../../src/modes/interactive/frame";
 import { Shell } from "../../src/ui/shell/shell";
 import { initTheme } from "../../src/ui/theme/service";
-import { hostContext, joinWelcomed, RELAY_URL, runDeferred, sessionHeader } from "../helpers/tcodingagen21";
+import {
+	hostContext,
+	joinRawGuest,
+	joinWelcomed,
+	RELAY_URL,
+	runDeferred,
+	sessionHeader,
+} from "../helpers/tcodingagen21";
 import { createTestSession, type TestSessionContext } from "../utilities";
 import { FakeWebSocket, installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
@@ -817,6 +824,47 @@ describe("CollabController", () => {
 		expect(ctx.collabHost).toBeUndefined();
 		expect(publishSpy).toHaveBeenCalledTimes(2);
 		expect(await hosts()).toEqual([]);
+	});
+
+	it("carries writable guests of a manual room on into the new session, and leaves view-only ones behind", async () => {
+		const { ctx, state } = makeControllerContext({ autoStart: "off" });
+		controller = new CollabController(ctx);
+		const first = await controller.start({ access: "control" });
+		const writer = await joinWelcomed(first.link);
+		const viewer = await joinWelcomed(first.viewLink);
+
+		switchSession(state);
+		const { next } = await writer.until("bye");
+		expect((await viewer.until("bye")).next).toBeUndefined();
+		await controller.idle();
+		const second = ctx.collabHost!;
+		expect(second.sessionId).toBe(state.sessionId);
+		expect(second.link).toBe(next!);
+		const moved = await joinRawGuest(next!);
+		expect((await moved.expect("welcome")).readOnly).toBeUndefined();
+
+		// Nobody who may write is left: the manual room ends with its session, as before.
+		moved.close();
+		while (second.hasWriter) await Bun.sleep(1);
+		switchSession(state);
+		await controller.idle();
+		expect(ctx.collabHost).toBeUndefined();
+	});
+
+	it("opens the promised room for a session switched again before anyone reached it", async () => {
+		const { ctx, state } = makeControllerContext({ autoStart: "off" });
+		controller = new CollabController(ctx);
+		const writer = await joinWelcomed((await controller.start({ access: "control" })).link);
+		switchSession(state);
+		const { next } = await writer.until("bye");
+		await controller.idle();
+		switchSession(state);
+		await controller.idle();
+		expect(ctx.collabHost).toMatchObject({ link: next, sessionId: state.sessionId });
+		await controller.stop("host stopped");
+		switchSession(state);
+		await controller.idle();
+		expect(ctx.collabHost).toBeUndefined();
 	});
 
 	it("caps registry access at view for auto-start view until control is requested", async () => {

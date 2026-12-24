@@ -16,6 +16,7 @@ import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { CollabCapabilities } from "@oh-my-pi/pi-wire";
 
 export const RELAY_URL = "ws://localhost:8788";
 
@@ -81,6 +82,8 @@ export function hostContext(
 			getSessionId: () => snapshot.header.id,
 			getCwd: () => snapshot.header.cwd,
 			snapshotForReplication: () => snapshot,
+			getLeafId: () => (snapshot.entries.at(-1) as { id?: string } | undefined)?.id ?? null,
+			getEntry: () => undefined,
 			onEntryAppended: undefined,
 		},
 		session: {
@@ -91,6 +94,7 @@ export function hostContext(
 			model: undefined,
 			thinkingLevel: undefined,
 			subscribe: () => noop,
+			subscribeCommandMetadataChanged: () => noop,
 			emitNotice: noop,
 			promptCustomMessage: resolved,
 			abort: resolved,
@@ -217,7 +221,13 @@ export function linkWriteToken(link: string): string | undefined {
  */
 export async function joinRawGuest(
 	link: string,
-	opts: { name?: string; proto?: number; writeToken?: string | null; onFrame?: (frame: CollabFrame) => void } = {},
+	opts: {
+		name?: string;
+		proto?: number;
+		writeToken?: string | null;
+		capabilities?: CollabCapabilities;
+		onFrame?: (frame: CollabFrame) => void;
+	} = {},
 ): Promise<RawGuest> {
 	const parsed = parseCollabLink(link);
 	if ("error" in parsed) throw new Error(parsed.error);
@@ -234,7 +244,13 @@ export async function joinRawGuest(
 		else queue.push(frame);
 	};
 	socket.onOpen = () =>
-		socket.send({ t: "hello", proto: opts.proto ?? COLLAB_PROTO, name: opts.name ?? "guest", writeToken });
+		socket.send({
+			t: "hello",
+			proto: opts.proto ?? COLLAB_PROTO,
+			name: opts.name ?? "guest",
+			writeToken,
+			capabilities: opts.capabilities,
+		});
 	socket.connect();
 	const next = (): Promise<CollabFrame> => {
 		const queued = queue.shift();
