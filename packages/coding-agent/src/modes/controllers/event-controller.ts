@@ -1863,6 +1863,7 @@ export class EventController {
 		// A loop started before the interrupt landed; that abort ends this loop
 		// as a plain user interrupt. Only main's run waits on outside work.
 		if (this.ctx.viewSession === this.ctx.session) this.#stoppedWaiting = false;
+		this.ctx.collabController?.devices.cancelNotice();
 		// A run with no user prompt in it (synthetic-only: `/goal` kickoff,
 		// approved-plan execution) must not measure prompt→yield from an unrelated
 		// earlier prompt. Normal user turns reseed via message_start before
@@ -3450,7 +3451,9 @@ export class EventController {
 		}
 		// The user stopped the run themselves: no prediction or toast for it.
 		if (options?.interrupted) return;
-		if (this.#settledRunStatus(event, this.#retryPending).state === "done") this.composerPrediction.request();
+		const { state } = this.#settledRunStatus(event, this.#retryPending);
+		if (state === "done") this.composerPrediction.request();
+		if (state === "done" || state === "error") this.ctx.collabController?.devices.notify(state);
 		this.sendErrorNotification(event);
 		// A voice call's delegated turn settles quietly (`#settledRunStatus`): no "Complete" toast mid-call.
 		if (!this.ctx.session.activeVoiceCall) this.sendCompletionNotification(event);

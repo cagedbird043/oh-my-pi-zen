@@ -260,6 +260,8 @@ export interface CollabHostOptions {
 	 * `stop()`. Teardown has already begun; the owner may start a successor.
 	 */
 	onEnded?: () => void;
+	/** A question began waiting for an answer, or the last one no longer does. */
+	onInputRequired?: (required: boolean) => void;
 }
 
 /**
@@ -300,6 +302,7 @@ export class CollabHost {
 	readonly #generation: number;
 	readonly #guestActionsReady: () => boolean;
 	readonly #onEnded: (() => void) | undefined;
+	readonly #onInputRequired: ((required: boolean) => void) | undefined;
 	readonly #access: CollabAccess;
 	#relayConnected = false;
 	#registryPublication: CollabHostPublication | null = null;
@@ -361,6 +364,7 @@ export class CollabHost {
 		this.#access = options.access ?? "control";
 		this.#guestActionsReady = options.guestActionsReady ?? (() => true);
 		this.#onEnded = options.onEnded;
+		this.#onInputRequired = options.onInputRequired;
 		// The room mirrors the session that is active when it is created; the
 		// frame guard and the registry snapshot compare against this from then on.
 		this.#sessionId = ctx.sessionManager.getSessionId();
@@ -507,6 +511,7 @@ export class CollabHost {
 			settled = true;
 			signal?.removeEventListener("abort", onAbort);
 			this.#pendingUi.delete(reqId);
+			if (this.#pendingUi.size === 0) this.#onInputRequired?.(false);
 			this.#endUiRequest(reqId, recipients);
 			resolve(result);
 		};
@@ -527,6 +532,7 @@ export class CollabHost {
 			inputKind: request.kind === "select" && request.approval ? "approval" : options?.ask ? "ask" : "dialog",
 		});
 		if (hadWritable && recipients.size === 0) settle({ kind: "unavailable" });
+		else this.#onInputRequired?.(true);
 		return promise;
 	}
 

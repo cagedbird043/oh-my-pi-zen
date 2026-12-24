@@ -4,6 +4,8 @@ import { APP_NAME, errorMessage, formatAge } from "@oh-my-pi/pi-utils";
 import { formatKeyHint } from "../ui/keys/hints";
 import { CollabGuestLink } from "../collab/guest";
 import type { CollabHost } from "../collab/host";
+import { runDeviceCommand } from "./collab-devices";
+import { collabBrowserLink } from "./helpers/collab-link";
 import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
 import { settings } from "../config/settings";
 import { parseExportArgs } from "../export/html/args";
@@ -28,13 +30,6 @@ import type { SlashCommandSpec } from "./types";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings";
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-
-/** Scheme-less display form of a collab browser deep link, OSC 8 linked to it. */
-function collabBrowserLink(webLink: string, label?: string): string {
-	const display = currentTheme().fg("accent", `\x1b[4m${label ?? webLink.replace(/^https?:\/\//, "")}\x1b[24m`);
-	if (/[\x00-\x1f\x7f]/.test(webLink)) return display;
-	return `\x1b]8;;${webLink}\x07${display}\x1b]8;;\x07`;
-}
 
 function bullet(): string {
 	return currentTheme().fg("accent", currentTheme().symbols.symbol("format.bullet"));
@@ -325,12 +320,15 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		name: "collab",
 		icon: "broadcast",
 		description: "Share this session live via a relay",
-		inlineHint: "[start|view|list|stop|status] [relayUrl]",
+		inlineHint: "[start|view|pair|devices|list|stop|status] [relayUrl]",
 		subcommands: subcommands({
 			view: "Share a read-only link (guests can watch, not prompt)",
 			list: "List active local Collab hosts (no links; use `omp collab link`)",
 			status: "Show link + participants",
 			stop: "Stop sharing",
+			pair: "Pair a phone or browser: it then finds your sessions by itself",
+			devices: "List paired devices",
+			unpair: "Revoke a paired device",
 		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
@@ -343,6 +341,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 		handleTui: clearThen(async (ctx, command) => {
 			const args = command.args.trim();
 			const { verb, rest } = parseSubcommand(args);
+			if (await runDeviceCommand(ctx, verb, rest)) return;
 			if (verb === "stop") {
 				await ctx.collabController.stop("host stopped");
 				ctx.showStatus("Collab stopped");

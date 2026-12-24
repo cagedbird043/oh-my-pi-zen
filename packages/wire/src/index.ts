@@ -12,6 +12,7 @@
  */
 
 import type { CollabCommandGuestFrame, CollabCommandHostFrame } from "./collab-commands";
+import type { CollabDeviceGuestFrame, CollabDeviceHostFrame } from "./collab-devices";
 import type { CollabQueryGuestFrame, CollabQueryHostFrame } from "./collab-queries";
 import type { RichTextPart } from "./rich-text";
 import type { TspTapeCommand } from "./tsp";
@@ -460,7 +461,8 @@ export type GuestFrame =
 			history?: TranscriptHistoryRequest;
 	  }
 	| CollabCommandGuestFrame
-	| CollabQueryGuestFrame;
+	| CollabQueryGuestFrame
+	| CollabDeviceGuestFrame;
 
 /** EventBus channels mirrored to guests (task subagent traffic only). */
 export type BusChannel = "task:subagent:progress" | "task:subagent:lifecycle";
@@ -521,7 +523,8 @@ export type HostFrame =
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true }
 	| CollabCommandHostFrame
-	| CollabQueryHostFrame;
+	| CollabQueryHostFrame
+	| CollabDeviceHostFrame;
 
 export type WireFrame = GuestFrame | HostFrame;
 
@@ -791,6 +794,7 @@ export type RelayControlToGuest = { t: "room-closed" };
 export type RelayControlMessage = RelayControlToHost | RelayControlToGuest;
 
 export * from "./collab-commands";
+export * from "./collab-devices";
 export * from "./collab-queries";
 export * from "./rich-text";
 export * from "./shell-trace";

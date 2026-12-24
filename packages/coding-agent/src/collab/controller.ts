@@ -11,6 +11,7 @@
  * is started, so a card that names generation N can never reach session N+1.
  * Guests who may drive the session are told the replacement's link and follow it
  * there, whatever the policy; view-only guests need a new link.
+ * Once a browser is paired, sessions are shared even with the policy off.
  */
 import { randomBytes } from "node:crypto";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -25,7 +26,9 @@ import {
 	type CollabRoomSecrets,
 	createRoomSecrets,
 } from "./host";
+import { CollabDevices } from "./devices/devices";
 import { formatCollabLink } from "./protocol";
+import type { PairedDevice } from "./devices/store";
 import type { CollabAccess } from "./registry";
 
 import { cfgCollabAutoStart, cfgCollabRelayUrl, cfgCollabWebUrl } from "./settings";
@@ -63,6 +66,8 @@ export interface CollabStartOptions {
 
 export class CollabController {
 	readonly instanceId: string;
+	/** Browsers paired with this machine. While there are any, every session is shared for them to find. */
+	readonly devices: CollabDevices;
 	#ctx: InteractiveModeContext;
 	#generation = 0;
 	#host: CollabHost | undefined;
@@ -91,6 +96,15 @@ export class CollabController {
 		this.#ctx = ctx;
 		// 64 random bits: unique per process on one machine, short enough for `omp collab link <id>` and socket paths.
 		this.instanceId = randomBytes(8).toString("hex");
+		this.devices = new CollabDevices({
+			session: () => ({ instanceId: this.instanceId, title: ctx.sessionManager.getSessionName() }),
+			onChange: change => this.#onDevicesChanged(change),
+			watchPresence: present =>
+				ctx.interceptInput(event => {
+					if (event.type === "key" || event.type === "mouse") present();
+					return false;
+				}),
+		});
 	}
 
 	/** The live room for the current session; stale or ending rooms are absent. */
@@ -105,7 +119,8 @@ export class CollabController {
 	}
 
 	get autoStartMode(): CollabAutoStart {
-		return cfgCollabAutoStart.get(this.#ctx.settings);
+		const mode = cfgCollabAutoStart.get(this.#ctx.settings);
+		return mode === "off" && this.devices.paired ? "control" : mode;
 	}
 
 	/**
@@ -123,10 +138,25 @@ export class CollabController {
 		// off: the setting is read live, so enabling it later applies to the
 		// next `/new`, `/resume`, or branch without restarting omp.
 		this.#observeSessionChanges();
+		if (!this.#shutdown) void this.devices.start();
 		const access = this.autoStartMode;
 		if (access === "off" || this.#shutdown || this.host || this.#ctx.collabGuest) return;
 		const started = this.#launchReporting(access, this.#stopEpoch);
 		this.#ops = this.#ops.then(() => started);
+	}
+
+	/** @returns a browser link that pairs one device with this machine. */
+	pairDevice(relay: string, onPaired: (device: PairedDevice) => void): Promise<string> {
+		return this.devices.pair(this.#resolveRelayUrl(relay), cfgCollabWebUrl.get(this.#ctx.settings) || "", onPaired);
+	}
+
+	#onDevicesChanged({ paired, revoked }: { paired: boolean; revoked: boolean }): void {
+		if (this.#shutdown) return;
+		// A revoked browser may hold the link of this room: replace it, and lead nobody there.
+		if (revoked) {
+			this.#handoff = undefined;
+			if (this.#host) this.#reapplyAutoStart(this.#stopHost(this.#host, "a paired device lost its access"));
+		} else if (paired) this.autoStart();
 	}
 
 	/** Admit hosting only for a restored local identity, preserving later stop/shutdown intent. */
@@ -237,7 +267,7 @@ export class CollabController {
 		this.#unsubscribeSessionMove = undefined;
 		// Stop before draining the chain: a room still connecting is aborted at
 		// once instead of holding shutdown for the relay connect timeout.
-		await this.stop(reason);
+		await Promise.all([this.stop(reason), this.devices.stop()]);
 		await this.#ops;
 	}
 
@@ -286,6 +316,10 @@ export class CollabController {
 			access,
 			guestActionsReady: () => this.#startupComplete && !this.#ctx.session.isSessionTransitioning,
 			onEnded: () => this.#onHostEnded(host),
+			onInputRequired: required => {
+				if (required) this.devices.notify("input");
+				else this.devices.cancelNotice();
+			},
 		});
 		this.#host = host;
 		this.#ctx.collabHost = host;
