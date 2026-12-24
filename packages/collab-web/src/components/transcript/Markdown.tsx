@@ -1,4 +1,4 @@
-import type { Token } from "@oh-my-pi/pi-utils/marked";
+import type { Token, TokenizerAndRendererExtension, Tokens } from "@oh-my-pi/pi-utils/marked";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
 import { listMayContinueAt } from "@oh-my-pi/pi-utils/marked-list";
 import type { ReactNode } from "react";
@@ -57,26 +57,54 @@ function safeHref(href: string): string | null {
 	return null; // unknown scheme (javascript:, data:, …)
 }
 
-const md = new Marked({
-	gfm: true,
-	renderer: {
-		// Raw HTML tokens (block + inline both arrive here) are escaped, never emitted.
-		html({ text }) {
-			const cleaned = text.replace(/<\/?(?:advisory|span|text)\b(?:\s[^>]*)?\s*\/?>/gi, "");
-			if (cleaned === "") return "";
-			return escapeHtml(unescapeHtml(cleaned));
+/**
+ * Rich rendering the web app installs at startup. The HTML export and the browser panel share this module without
+ * it and keep plain Markdown.
+ */
+export interface RichMarkdown {
+	extensions: TokenizerAndRendererExtension[];
+	/** Inert markup for an embed; undefined for other HTML, which stays escaped here. */
+	embedHtml(html: string): string | undefined;
+	imageHtml(token: Tokens.Image): string;
+	/** Bring freshly inserted top-level nodes to life; `live` nodes are the open tail of a streaming reply. */
+	enhance(nodes: readonly Node[], live: boolean): void;
+}
+
+let rich: RichMarkdown | undefined;
+
+const createMarked = (extensions: TokenizerAndRendererExtension[]): Marked =>
+	new Marked({
+		gfm: true,
+		renderer: {
+			image(token) {
+				return rich?.imageHtml(token) ?? false;
+			},
+			// Raw HTML tokens (block + inline both arrive here) are escaped, never emitted.
+			html({ text }) {
+				const embed = rich?.embedHtml(text);
+				if (embed !== undefined) return embed;
+				const cleaned = text.replace(/<\/?(?:advisory|span|text)\b(?:\s[^>]*)?\s*\/?>/gi, "");
+				if (cleaned === "") return "";
+				return escapeHtml(unescapeHtml(cleaned));
+			},
+			link({ href, title, tokens }) {
+				const inner = this.parser.parseInline(tokens);
+				const url = safeHref(href);
+				if (url === null) return inner;
+				const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
+				return `<a href="${escapeHtml(url)}"${titleAttr} target="_blank" rel="noopener">${inner}</a>`;
+			},
 		},
-		link({ href, title, tokens }) {
-			const inner = this.parser.parseInline(tokens);
-			const url = safeHref(href);
-			if (url === null) return inner;
-			const titleAttr = title ? ` title="${escapeHtml(title)}"` : "";
-			return `<a href="${escapeHtml(url)}"${titleAttr} target="_blank" rel="noopener">${inner}</a>`;
-		},
-	},
-	breaks: true,
-});
-md.use(mathExtension);
+		breaks: true,
+	}).use(mathExtension, { extensions });
+
+let md = createMarked([]);
+
+/** Installs rich rendering for every Markdown on the page; undefined goes back to plain Markdown. */
+export function installRichMarkdown(value: RichMarkdown | undefined): void {
+	rich = value;
+	md = createMarked(value?.extensions ?? []);
+}
 
 function renderMarkdown(text: string): string {
 	try {
@@ -87,8 +115,12 @@ function renderMarkdown(text: string): string {
 }
 
 export const Markdown = memo(function Markdown({ text }: { text: string }): ReactNode {
-	const html = useMemo(() => renderMarkdown(text), [text]);
-	return <div className="tr-md" dangerouslySetInnerHTML={{ __html: html }} />;
+	const html = useMemo(() => ({ __html: renderMarkdown(text) }), [text]);
+	const rootRef = useRef<HTMLDivElement>(null);
+	useLayoutEffect(() => {
+		if (rootRef.current) rich?.enhance([...rootRef.current.childNodes], false);
+	}, [html]);
+	return <div ref={rootRef} className="tr-md" dangerouslySetInnerHTML={html} />;
 });
 
 /**
@@ -137,7 +169,9 @@ function stableTokenCount(src: string, tokens: readonly Token[]): { count: numbe
 				next !== 0x20 &&
 				next !== 0x0a &&
 				WHITESPACE_LINE.exec(src) === null &&
-				(prev?.type !== "list" || !listMayContinueAt(src, tokenEnd, prev.raw))
+				(prev?.type !== "list" || !listMayContinueAt(src, tokenEnd, prev.raw)) &&
+				// A sibling `:::card` joins the implicit group above it across blank lines.
+				(next !== 0x3a || !(prev && "implicit" in prev))
 			) {
 				count = i + 1;
 				end = tokenEnd;
@@ -218,14 +252,20 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { tex
 	const shownTextRef = useRef(text);
 	useLayoutEffect(() => {
 		const root = rootRef.current;
-		if (root === null || text === shownTextRef.current) return;
+		if (root === null) return;
+		if (text === shownTextRef.current) {
+			rich?.enhance([...root.childNodes], true);
+			return;
+		}
 		shownTextRef.current = text;
 		const rendered = renderStreamingMarkdown(text, prefixRef.current);
 		const prefix = rendered.prefix;
 		prefixRef.current = prefix;
 		const applied = appliedRef.current;
+		let settled = 0;
 		if (applied !== null && (prefix === applied.prefix || prefix.html.startsWith(applied.prefix.html))) {
 			while (root.childNodes.length > applied.nodeCount) root.lastChild!.remove();
+			settled = applied.nodeCount;
 			if (prefix !== applied.prefix) {
 				root.insertAdjacentHTML("beforeend", prefix.html.slice(applied.prefix.html.length));
 				appliedRef.current = { prefix, nodeCount: root.childNodes.length };
@@ -234,8 +274,11 @@ export const StreamingMarkdown = memo(function StreamingMarkdown({ text }: { tex
 			root.innerHTML = prefix.html;
 			appliedRef.current = { prefix, nodeCount: root.childNodes.length };
 		}
+		if (root.childNodes.length > settled) rich?.enhance([...root.childNodes].slice(settled), false);
+		const frozen = root.childNodes.length;
 		// `rendered.html` always starts with the frozen prefix's markup.
 		root.insertAdjacentHTML("beforeend", rendered.html.slice(prefix.html.length));
+		rich?.enhance([...root.childNodes].slice(frozen), true);
 	}, [text]);
 	return <div ref={rootRef} className="tr-md" dangerouslySetInnerHTML={initialHtml} />;
 });

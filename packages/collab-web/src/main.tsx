@@ -1,5 +1,6 @@
 import "@oh-my-pi/pi-utils/bun/polyfill";
 import { createRoot } from "react-dom/client";
+import "./rich";
 import { App } from "./app";
 import "./styles/tokens.css";
 import "./styles/base.css";
