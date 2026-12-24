@@ -13,6 +13,7 @@ import {
 import type { ReactNode } from "react";
 import { useRef } from "react";
 import type { GuestClient } from "../../lib/client";
+import { loadMachines } from "../../lib/machines";
 import type { OpenPanel, PanelKind } from "../../lib/panels";
 
 const PANELS: readonly { kind: PanelKind; label: string; icon: ReactNode }[] = [
@@ -73,7 +74,7 @@ export function SessionMenu({
 					</>
 				)}
 				{item("Agents", <Users size={15} />, onToggleRail)}
-				{item("Leave", <LogOut size={15} />, onLeave)}
+				{item(loadMachines().length > 0 ? "All sessions" : "Leave", <LogOut size={15} />, onLeave)}
 			</div>
 		</>
 	);
