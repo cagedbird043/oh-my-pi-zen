@@ -7,9 +7,11 @@ export interface BannersProps {
 	loading: GuestSnapshot["loading"];
 	onRejoin(): void;
 	onNewLink(): void;
+	/** Leaving leads to the list of sessions rather than to an empty form. */
+	paired: boolean;
 }
 
-export function Banners({ phase, endedReason, loading, onRejoin, onNewLink }: BannersProps): ReactNode {
+export function Banners({ phase, endedReason, loading, onRejoin, onNewLink, paired }: BannersProps): ReactNode {
 	const progress = loading && loading.total > 0 ? ` ${Math.floor((loading.received / loading.total) * 100)}%` : "";
 	if (phase === "connecting" || phase === "waiting") {
 		return (
@@ -38,7 +40,7 @@ export function Banners({ phase, endedReason, loading, onRejoin, onNewLink }: Ba
 							Rejoin
 						</button>
 						<button type="button" className="sh-btn" onClick={onNewLink}>
-							New link
+							{paired ? "All sessions" : "New link"}
 						</button>
 					</div>
 				</div>

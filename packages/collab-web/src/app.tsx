@@ -12,6 +12,7 @@ import { HeaderBar } from "./components/shell/HeaderBar";
 import { Toasts } from "./components/shell/Toasts";
 import { Transcript } from "./components/transcript/Transcript";
 import { GuestClient } from "./lib/client";
+import { destinationOf, loadMachines, type Machine, saveMachines } from "./lib/machines";
 import type { OpenPanel } from "./lib/panels";
 import { useGuestSnapshot } from "./lib/use-guest";
 import { setHostImageLoader } from "./rich/embeds";
@@ -21,6 +22,12 @@ import "./components/shell/shell.css";
 const NAME_KEY = "omp.collab.name";
 /** Widths at which shell.css draws the agents rail over the panel instead of beside it. */
 const RAIL_OVERLAY = "(max-width: 900px)";
+
+/** A session of a paired machine. */
+interface SessionRef {
+	machineId: string;
+	instanceId: string;
+}
 
 interface Creds {
 	link: string;
@@ -47,6 +54,11 @@ export function App(): ReactNode {
 	const [client, setClient] = useState<GuestClient | null>(null);
 	const [connectError, setConnectError] = useState<string | null>(null);
 	const credsRef = useRef<Creds | null>(null);
+	const [machines, setMachines] = useState(loadMachines);
+	const [pairing, setPairing] = useState<string | null>(null);
+	const [wanted, setWanted] = useState<SessionRef | null>(null);
+	/** The session on screen, when a paired machine opened it; stays through its room changes. */
+	const openedRef = useRef<SessionRef | null>(null);
 
 	const connect = useCallback((link: string, name: string, moved = false): void => {
 		let next: GuestClient;
@@ -78,6 +90,8 @@ export function App(): ReactNode {
 	}, []);
 
 	const leave = useCallback((): void => {
+		credsRef.current = null;
+		openedRef.current = null;
 		setClient(prev => {
 			prev?.close();
 			return null;
@@ -91,6 +105,60 @@ export function App(): ReactNode {
 	}, [connect]);
 
 	const follow = useCallback((link: string): void => connect(link, storedName(), true), [connect]);
+
+	/** Joins, pairs or opens whatever a link or the address leads to. */
+	const visit = useCallback(
+		(text: string, name = storedName()): void => {
+			const destination = destinationOf(text);
+			if (destination.kind === "session") {
+				openedRef.current = null;
+				connect(destination.link, name);
+				return;
+			}
+			leave();
+			if (destination.kind === "pair") setPairing(destination.link);
+			else setWanted(destination);
+		},
+		[connect, leave],
+	);
+
+	const openSession = useCallback(
+		(machine: Machine, link: string, instanceId: string): void => {
+			setWanted(null);
+			openedRef.current = { machineId: machine.id, instanceId };
+			connect(link, storedName());
+		},
+		[connect],
+	);
+
+	const addMachine = useCallback((): void => {
+		setPairing(null);
+		setMachines(loadMachines());
+	}, []);
+
+	const forgetMachine = useCallback(({ id }: Machine): void => {
+		const left = loadMachines().filter(machine => machine.id !== id);
+		saveMachines(left);
+		setMachines(left);
+	}, []);
+
+	// A notification asks what is on screen, or was clicked.
+	useEffect(() => {
+		const worker = navigator.serviceWorker;
+		if (!worker) return;
+		const listen = ({ data, ports }: MessageEvent<{ type: string } & SessionRef>): void => {
+			const opened = openedRef.current;
+			const shown = opened?.machineId === data.machineId && opened.instanceId === data.instanceId;
+			if (data.type === "omp-is-open") ports[0]?.postMessage(shown);
+			else if (data.type === "omp-open" && data.instanceId && !shown) {
+				leave();
+				setWanted({ machineId: data.machineId, instanceId: data.instanceId });
+			}
+		};
+		worker.addEventListener("message", listen);
+		worker.startMessages();
+		return () => worker.removeEventListener("message", listen);
+	}, [leave]);
 
 	// Visual Viewport: adjust app height to fit screen space when mobile keyboard opens.
 	useEffect(() => {
@@ -112,18 +180,38 @@ export function App(): ReactNode {
 		};
 	}, []);
 
-	// Deep link: a page load with a hash auto-connects.
+	// Deep link: a page load with a hash auto-connects, and so does going back or forward to one.
 	useEffect(() => {
-		const link = hashLink();
-		if (link) connect(link, storedName());
-	}, [connect]);
+		const follow = (): void => {
+			const link = hashLink();
+			if (link === (credsRef.current?.link ?? null)) return;
+			if (link) visit(link);
+			else leave();
+		};
+		follow();
+		window.addEventListener("hashchange", follow);
+		return () => window.removeEventListener("hashchange", follow);
+	}, [visit, leave]);
 
 	useEffect(() => {
 		if (!client) document.title = "omp collab";
 	}, [client]);
 
 	if (!client) {
-		return <ConnectScreen defaultName={storedName()} error={connectError} onConnect={connect} />;
+		return (
+			<ConnectScreen
+				defaultName={storedName()}
+				error={connectError}
+				onConnect={visit}
+				pairing={pairing}
+				onPaired={addMachine}
+				onPairingCancelled={() => setPairing(null)}
+				machines={machines}
+				wanted={wanted}
+				onOpen={openSession}
+				onForget={forgetMachine}
+			/>
+		);
 	}
 	return <Session client={client} onLeave={leave} onRejoin={rejoin} onMoved={follow} />;
 }
@@ -268,6 +356,7 @@ function Session({ client, onLeave, onRejoin, onMoved }: SessionProps): ReactNod
 				loading={snap.loading}
 				onRejoin={onRejoin}
 				onNewLink={onLeave}
+				paired={loadMachines().length > 0}
 			/>
 			<Toasts notices={snap.notices} />
 		</div>

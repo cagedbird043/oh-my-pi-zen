@@ -11,6 +11,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type {
 	BusChannel,
 	CollabCommandHostFrame,
+	CollabDeviceHostFrame,
 	CollabQueryHostFrame,
 	CollabUiRequest,
 	GuestFrame,
@@ -126,7 +127,8 @@ export type CollabFrame =
 	/** `resync`: the host no longer counts this guest as joined; the guest should send `hello` again. */
 	| { t: "error"; message: string; resync?: true }
 	| CollabCommandHostFrame
-	| CollabQueryHostFrame;
+	| CollabQueryHostFrame
+	| CollabDeviceHostFrame;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Pre-serialized frames: the host bounds replicated payloads by serializing

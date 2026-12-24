@@ -17,6 +17,8 @@ import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { CollabController } from "@oh-my-pi/pi-coding-agent/collab/controller";
+import { DeviceLobby } from "@oh-my-pi/pi-coding-agent/collab/devices/lobby";
+import { addDevice } from "@oh-my-pi/pi-coding-agent/collab/devices/store";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost, CollabHostStoppedError } from "@oh-my-pi/pi-coding-agent/collab/host";
 import { COLLAB_PROTO, type CollabFrame } from "@oh-my-pi/pi-coding-agent/collab/protocol";
@@ -824,6 +826,25 @@ describe("CollabController", () => {
 		expect(ctx.collabHost).toBeUndefined();
 		expect(publishSpy).toHaveBeenCalledTimes(2);
 		expect(await hosts()).toEqual([]);
+	});
+
+	it("shares sessions for a paired device with auto-start off, and moves to a new link when one is revoked", async () => {
+		// The devices' own rooms are covered in devices.test.ts; the in-memory relay holds only this one.
+		spyOn(DeviceLobby.prototype, "update").mockImplementation(() => {});
+		const lost = await addDevice("lost", RELAY_URL);
+		await addDevice("kept", RELAY_URL);
+		const { ctx } = makeControllerContext({ autoStart: "off" });
+		controller = new CollabController(ctx);
+		controller.autoStart();
+		await settled(1);
+		const { link, access } = ctx.collabHost!;
+		expect(access).toBe("control");
+		const guest = await joinRawGuest(link);
+
+		await controller.devices.revoke(lost);
+		expect((await guest.until("bye")).next).toBeUndefined();
+		await settled(2);
+		expect(ctx.collabHost!.link).not.toBe(link);
 	});
 
 	it("carries writable guests of a manual room on into the new session, and leaves view-only ones behind", async () => {

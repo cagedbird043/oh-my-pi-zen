@@ -38,6 +38,9 @@ The guest's previous session is restored on `/leave` (or when the host stops).
 | `/collab status`       | Show link + participants                                                            |
 | `/collab stop`         | Stop sharing                                                                        |
 | `/collab list`         | List every active local Collab host (no links)                                      |
+| `/collab pair`         | Pair a phone or browser with this machine                                           |
+| `/collab devices`      | List paired devices                                                                 |
+| `/collab unpair <n>`   | Revoke a paired device by its number in that list, or by name                       |
 | `/join <link>`         | Join a shared session as a guest                                                    |
 | `/leave`               | Leave (guest) or stop sharing (host)                                                |
 
@@ -60,6 +63,17 @@ Explicit stop also cancels pending automatic launches without changing the saved
 A room can also end on its own: the relay closes it for good, or the host's send backlog exceeds its limit (`Collab ended: …`). Its guests must rejoin to resync, but the session keeps following the live auto-start policy: once the ended room has withdrawn, a replacement room (next generation) is hosted for the same session. An auto-started room the relay never opens — the relay is unreachable, or the connection times out — is retried the same way; no guest or registry reader ever saw it, so the retry reuses its generation and a session that recovers still publishes generation 1 first. The first replacement is immediate; if rooms keep ending, or the relay stays unavailable, within five minutes of each other, each further replacement waits twice as long (1 s, 2 s, 4 s, … up to 60 s). `/collab`, a session switch, `/collab stop`, and shutdown are not held behind that wait. With auto-start `off`, a manually started room that ends this way stays down until `/collab` is run again.
 
 Guest ownership begins before replica activation and lasts through restoration of the previous local session. Neither joining, resynchronizing, nor a failed join may publish the replica as a local host. Leaving waits for restoration; a restoration failure is reported and keeps hosting blocked. An explicit stop during restoration suppresses its pending automatic restart without cancelling the restoration itself.
+
+### Paired devices
+
+`/collab pair` prints a link and QR code that pairs one browser with this machine. The link works once and expires after ten minutes. A paired browser keeps a home page at the web UI's own address: it lists every shared session on the machine, whether it is working, idle or waiting for an answer, and opens any of them without another link.
+
+- While a device is paired, every interactive session is shared with control access even if `collab.autoStart` is `off`. Set it to `view` to give out read-only sessions only. A session appears once its omp process has been started, or paired, with a version that knows about devices.
+- One omp process serves the device rooms and another takes over within seconds when it exits. With no omp running the page says the machine is not reachable; pairing does not start omp.
+- Notifications are off until you turn them on per machine on that page. The browser is told ten seconds after a run finishes or fails, or a question starts waiting, unless someone uses the terminal in the meantime or that session is already in front in the browser. They go from this machine straight to the browser vendor's push service (Google, Mozilla or Apple), which it must be able to reach; the content, machine and session name, is encrypted for the browser. On an iPhone or iPad, add the page to the Home Screen first, open it from there and paste the pairing link into it.
+- `/collab unpair` closes the device's room and every shared room of the machine, so links it held stop working. Sessions are shared again under new links while other devices are paired. Forgetting the machine in the browser revokes the device too.
+
+Pairings are kept in `~/.omp/collab-devices.json`, readable only by its owner, and are shared by all profiles. The relay stores nothing about them.
 
 ### Listing active local hosts
 
@@ -143,7 +157,9 @@ Guests with a view-only link can read everything live — back-transcript, strea
 
 Advisor records are not guest-visible subagents: they are excluded from roster snapshots and transcript fetches, and advisor chat/kill/revive commands are rejected.
 
-Other session/machine commands remain host-only: `/model`, `/compact`, `/resume`, `/branch`, bash (`!`), python (`$`), skills, etc. Guests keep a small local allowlist (`/dump`, `/export`, `/copy`, `/open`, `/help`, `/hotkeys`, `/theme`, `/settings`, `/leave`, `/collab`, `/exit`, `/quit`).
+In the web client, guests with a full link can also run most of the host's slash commands, prompt templates and skills, and use its panels for models and effort, saved sessions, history and branches, side questions and host settings. Commands run on the host and answer only the guest who sent them. Credentials are never shown or accepted there. When the host moves to another session through `/new` or `/resume`, writable web guests follow it.
+
+In a terminal guest, other session/machine commands remain host-only: `/model`, `/compact`, `/resume`, `/branch`, bash (`!`), python (`$`), skills, etc. Guests keep a small local allowlist (`/dump`, `/export`, `/copy`, `/open`, `/help`, `/hotkeys`, `/theme`, `/settings`, `/leave`, `/collab`, `/exit`, `/quit`).
 
 When a guest joins during an assistant turn, that in-flight turn appears on the first subsequent `message_update`: the guest synthesizes the missing `message_start` from the update's full accumulating message before forwarding the delta. If the host emits no further update for that turn after the guest joins, there is no update from which to synthesize the live component. The durable entry still reaches the replica's message state, but entry frames are intentionally not rendered, so that edge case can remain absent from the live TUI.
 
@@ -192,6 +208,8 @@ The relay is a small content-blind Go service. It keeps no state beyond live con
 - [`src/collab/controller.ts`](../packages/coding-agent/src/collab/controller.ts) — auto-start and room rotation
 - [`src/collab/host.ts`](../packages/coding-agent/src/collab/host.ts), [`guest.ts`](../packages/coding-agent/src/collab/guest.ts) — authoritative host and local replica
 - [`src/collab/protocol.ts`](../packages/coding-agent/src/collab/protocol.ts), [`crypto.ts`](../packages/coding-agent/src/collab/crypto.ts), [`relay-client.ts`](../packages/coding-agent/src/collab/relay-client.ts) — frames, links, encryption, and transport
+- [`src/collab/guest-commands.ts`](../packages/coding-agent/src/collab/guest-commands.ts), [`guest-queries.ts`](../packages/coding-agent/src/collab/guest-queries.ts), [`guest-panels.ts`](../packages/coding-agent/src/collab/guest-panels.ts) — slash commands and panels of web guests
+- [`src/collab/devices`](../packages/coding-agent/src/collab/devices/) — pairing, device rooms, and Web Push
 - [`src/collab/registry.ts`](../packages/coding-agent/src/collab/registry.ts) — private local host discovery
 - [`src/collab/settings.ts`](../packages/coding-agent/src/collab/settings.ts) — `collab.*` defaults
 - [`packages/collab-web`](../packages/collab-web/) — browser guest and local development relay
