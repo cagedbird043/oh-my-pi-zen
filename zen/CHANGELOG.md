@@ -2,6 +2,37 @@
 
 ## [Unreleased]
 
+## [19.8.14-zen.1] - 2026-12-24
+
+### Added
+
+- 网页 collab 支持斜杠命令、提示词模板和技能。输入 `/` 打开命令列表，命令在主机上执行，结果只显示给发起的访客。
+  Web collab guests can run slash commands, prompt templates and skills. Type `/` for the list; commands run on the host and answer only the guest who sent them.
+- 网页 collab 新增面板：切换模型和推理强度、浏览和恢复会话、回退历史与分支、旁聊、修改主机设置。凭据不会显示在网页上。
+  Web collab now has panels for models and effort, saved sessions, history and branches, side questions and host settings. Credentials never appear there.
+- 网页 collab 可以渲染代码高亮、Mermaid、SVG、表格图表、提示框、标签页、图片和网页嵌入，支持粘贴和拖拽图片。远程内容点击后才加载。
+  Web collab renders highlighted code, Mermaid, SVG, table charts, callouts, tabs, images and embeds, and accepts pasted or dropped images. Remote content loads only on click.
+- `/collab pair` 将手机或浏览器与本机配对。配对后打开网页就能看到并进入本机的会话，不再需要链接。用 `/collab devices` 查看设备，用 `/collab unpair` 撤销。
+  `/collab pair` pairs a phone or browser with this machine, which then lists and opens its sessions without a link. See devices with `/collab devices` and revoke one with `/collab unpair`.
+- 已配对的设备可以开启通知：任务完成、出错或等待回答时，浏览器会收到推送。通知内容端到端加密，由本机直接发给浏览器厂商的推送服务。
+  Paired devices can turn on notifications for finished or failed runs and waiting questions. They are end-to-end encrypted and go from this machine straight to the browser vendor's push service.
+
+### Changed
+
+- 跟进上游 19.8.14。更新改动了您设置过的选项的默认值时，omp 会询问一次保留原值还是改用新默认值。
+  Updated to upstream 19.8.14. When an update changes the default of a setting you configured, omp asks once whether to keep your value or use the new default.
+- 使用 `steeringTarget: aside` 时，快速按两次 Enter 可以把消息直接发给正在运行的任务。
+  With `steeringTarget: aside`, press Enter twice quickly to send a message straight to the running agent.
+- 有设备配对时，即使 `collab.autoStart` 为 `off`，每个会话也会自动共享并允许控制。只想提供只读会话时设为 `view`。
+  While a device is paired, every session is shared with control access even if `collab.autoStart` is `off`. Set it to `view` to share read-only.
+- 主机执行 `/new` 或恢复其他会话后，可写的网页访客会自动进入新会话。
+  Writable web guests now follow the host into the new session after `/new` or a resume.
+
+### Fixed
+
+- 网页会话标题跟随 `/rename` 更新，标题里的图标不再显示为方块。
+  The web session title now follows `/rename`, and its icons no longer show as boxes.
+
 ## [19.8.12-zen.1] - 2026-12-24
 
 ### Changed
