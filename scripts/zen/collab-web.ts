@@ -26,6 +26,8 @@ export async function stageCollabWeb(
 			outdir: path.join(destination, "dist"),
 			target: "browser",
 			minify: true,
+			// Diagrams and charts load on first use.
+			splitting: true,
 			define: { "process.env.NODE_ENV": '"production"' },
 			naming: { entry: "[hash].[ext]", chunk: "[hash].[ext]", asset: "[hash].[ext]" },
 		});
