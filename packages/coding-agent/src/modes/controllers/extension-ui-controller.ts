@@ -16,6 +16,7 @@ import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger } from "@oh-my-pi/pi-utils";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
+import { inGuestCommand } from "../../collab/command-feedback";
 import type { CollabHost } from "../../collab/host";
 import type {
 	CompactOptions,
@@ -148,7 +149,7 @@ function linkedSignal(parent: AbortSignal | undefined, controller: AbortControll
 	return parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
 }
 
-function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectItem[] {
+export function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectItem[] {
 	return options.map(option =>
 		typeof option === "string"
 			? option
@@ -830,6 +831,15 @@ export class ExtensionUiController {
 		]);
 		(winner.remote ? localAbort : remoteAbort).abort();
 		return winner.value;
+	}
+
+	/** Mirror a dialog that a collab guest's command opened; dialogs the host user opened stay local. */
+	mirrorGuestCommand(
+		request: CollabUiRequestDraft,
+		signal: AbortSignal | undefined,
+		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
+	): Promise<string | undefined> {
+		return inGuestCommand() ? this.#raceCollabDialog(request, signal, local) : local(signal);
 	}
 
 	/** Race a single local prompt against the same prompt mirrored to collab guests. */
@@ -1619,10 +1629,22 @@ export class ExtensionUiController {
 		dialogOptions?: InteractiveSelectorDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<boolean> {
-		const result = await this.showHookSelector(`${title}\n${message}`, ["Yes", "No"], dialogOptions, {
-			kind: extra?.kind ?? "permission",
-			confirm: true,
-		});
+		const prompt = `${title}\n${message}`;
+		const options = ["Yes", "No"];
+		const result = await this.mirrorGuestCommand(
+			{ kind: "select", title: prompt, options: toWireSelectOptions(options) },
+			dialogOptions?.signal,
+			signal =>
+				this.showHookSelector(
+					prompt,
+					options,
+					{ ...dialogOptions, signal },
+					{
+						kind: extra?.kind ?? "permission",
+						confirm: true,
+					},
+				),
+		);
 		return result === "Yes";
 	}
 

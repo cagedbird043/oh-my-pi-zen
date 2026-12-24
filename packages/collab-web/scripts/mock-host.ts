@@ -9,7 +9,15 @@
  * of the fixture JSONL — exactly the frames a real `omp /collab` host emits.
  */
 
-import type { AgentSnapshot, HostFrame, SessionEntry, SessionState, WireFrame } from "@oh-my-pi/pi-wire";
+import type {
+	AgentSnapshot,
+	CollabCommandInfo,
+	HostFrame,
+	ImageContent,
+	SessionEntry,
+	SessionState,
+	WireFrame,
+} from "@oh-my-pi/pi-wire";
 import { generateRoomKey, importRoomKey, open, seal } from "../src/lib/codec";
 import { COLLAB_PROTO, formatCollabLink, generateRoomId, packEnvelope, unpackEnvelope } from "../src/lib/link";
 import {
@@ -43,6 +51,27 @@ const agents: AgentSnapshot[] = fixtureAgents.map(agent => ({ ...agent }));
 const peers = new Map<number, string>();
 const transcriptBytes = new TextEncoder().encode(subagentTranscriptJsonl);
 const transcriptDecoder = new TextDecoder();
+
+/** Commands the web palette can be tried with; `/slow` stays running until its reply. */
+const commands: CollabCommandInfo[] = [
+	{ name: "model", aliases: ["models"], description: "Switch model", hint: "[model]", source: "builtin" },
+	{ name: "compact", description: "Summarize the context to free tokens", hint: "[focus]", source: "builtin" },
+	{ name: "plan", description: "Toggle plan mode", source: "builtin" },
+	{
+		name: "goal",
+		description: "Work toward an objective across turns",
+		source: "builtin",
+		subcommands: [
+			{ name: "set", description: "Set the objective", usage: "<objective>" },
+			{ name: "show", description: "Show the goal" },
+			{ name: "drop", description: "Remove the goal" },
+		],
+	},
+	{ name: "usage", description: "Show token usage as a table", source: "builtin" },
+	{ name: "slow", description: "Reply after three seconds", source: "builtin" },
+	{ name: "deploy", description: "Ship the current branch", hint: "<env>", source: "file" },
+	{ name: "skill:review", description: "Review the working tree", source: "skill" },
+];
 
 let lastEntryId: string | null = entries[entries.length - 1]?.id ?? null;
 let streaming = false;
@@ -165,7 +194,7 @@ function peerName(fromPeer: number): string {
 	return peers.get(fromPeer) ?? `guest-${fromPeer}`;
 }
 
-function handleHello(name: string, proto: number, fromPeer: number): void {
+function handleHello(name: string, proto: number, listCommands: boolean, fromPeer: number): void {
 	if (proto !== COLLAB_PROTO) {
 		sendFrame(
 			{ t: "error", message: `protocol mismatch: host speaks v${COLLAB_PROTO}, guest sent v${proto}` },
@@ -187,11 +216,12 @@ function handleHello(name: string, proto: number, fromPeer: number): void {
 		fromPeer,
 	);
 	sendFrame({ t: "snapshot-chunk", entries: [...entries], final: true }, fromPeer);
+	if (listCommands) sendFrame({ t: "commands", commands }, fromPeer);
 	console.log(`mock-host: ${cleanName} joined (peer ${fromPeer})`);
 	broadcastState();
 }
 
-function handlePrompt(text: string, fromPeer: number): void {
+function handlePrompt(text: string, images: readonly ImageContent[] | undefined, fromPeer: number): void {
 	liveEntrySeq++;
 	appendEntry({
 		id: `live-${liveEntrySeq}`,
@@ -199,7 +229,7 @@ function handlePrompt(text: string, fromPeer: number): void {
 		timestamp: new Date().toISOString(),
 		type: "custom_message",
 		customType: "collab-prompt",
-		content: text,
+		content: images?.length ? [{ type: "text", text }, ...images] : text,
 		details: { from: peerName(fromPeer) },
 		display: true,
 	});
@@ -209,6 +239,27 @@ function handlePrompt(text: string, fromPeer: number): void {
 		return;
 	}
 	startReplay();
+}
+
+async function handleCommand(reqId: number, text: string, fromPeer: number): Promise<void> {
+	const name = /^\/(\S+)/.exec(text)?.[1];
+	const known = commands.find(command => command.name === name || command.aliases?.includes(name ?? ""));
+	if (!known || known.source !== "builtin") {
+		handlePrompt(text, undefined, fromPeer);
+		sendFrame({ t: "command-end", reqId }, fromPeer);
+		return;
+	}
+	if (name === "slow") await Bun.sleep(3_000);
+	if (name === "model" && /nope/.test(text)) {
+		sendFrame({ t: "command-end", reqId, error: "No model matches “nope”." }, fromPeer);
+		return;
+	}
+	const reply =
+		name === "usage"
+			? "| Kind | Tokens |\n|---|---|\n| Input | 48,210 |\n| Output | 3,904 |\n| Cache read | 512,400 |"
+			: `\`${text}\` ran on the mock host.`;
+	sendFrame({ t: "command-output", reqId, text: reply }, fromPeer);
+	sendFrame({ t: "command-end", reqId }, fromPeer);
 }
 
 function handleAbort(fromPeer: number): void {
@@ -236,10 +287,13 @@ function handleFetchTranscript(reqId: number, fromByte: number, fromPeer: number
 function handleFrame(frame: WireFrame, fromPeer: number): void {
 	switch (frame.t) {
 		case "hello":
-			handleHello(frame.name, frame.proto, fromPeer);
+			handleHello(frame.name, frame.proto, frame.capabilities?.commands === true, fromPeer);
+			break;
+		case "command":
+			void handleCommand(frame.reqId, frame.text, fromPeer);
 			break;
 		case "prompt":
-			handlePrompt(frame.text, fromPeer);
+			handlePrompt(frame.text, frame.images, fromPeer);
 			break;
 		case "abort":
 			handleAbort(fromPeer);

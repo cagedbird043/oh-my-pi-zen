@@ -16,6 +16,11 @@
 import type {
 	AgentSnapshot,
 	AssistantMessage,
+	CollabCommandInfo,
+	CollabQuery,
+	CollabQueryKind,
+	CollabQueryMap,
+	CollabQueryResult,
 	CollabUiRequest,
 	CollabUiResponseValue,
 	CompactionEntry,
@@ -61,6 +66,8 @@ export interface Notice {
 export interface GuestSnapshot {
 	phase: ConnectionPhase;
 	endedReason: string | null;
+	/** Link to the room the host moved this guest to; the session here has ended. */
+	movedTo: string | null;
 	header: SessionHeader | null;
 	entries: readonly SessionEntry[];
 	state: SessionState | null;
@@ -79,6 +86,12 @@ export interface GuestSnapshot {
 	readOnly: boolean;
 	/** Pending host-side UI request (`ask` select/editor) this guest can answer. */
 	uiRequest: CollabUiRequest | null;
+	/** Slash commands this guest may run; null until the host lists them (read-only link, older host). */
+	commands: readonly CollabCommandInfo[] | null;
+	/** The host answers {@link GuestClient.query}, and this guest may ask for more than images. */
+	panels: boolean;
+	/** Commands this guest ran, newest last; private to this browser. */
+	commandRuns: readonly CommandRun[];
 	/** Capped at 50, newest last. */
 	notices: readonly Notice[];
 	/** Snapshot download progress between `welcome` and its final chunk, else null. */
@@ -86,6 +99,18 @@ export interface GuestSnapshot {
 	history: { remaining: number; loading: boolean; error: string | null };
 }
 
+/** One slash command this guest ran on the host. */
+export interface CommandRun {
+	reqId: number;
+	text: string;
+	output: string;
+	/** `warned`: the command ended normally, but the host warned about it (often a refusal). */
+	status: "running" | "done" | "warned" | "failed";
+	warned?: boolean;
+	error?: string;
+}
+
+const MAX_COMMAND_RUNS = 5;
 const MAX_NOTICES = 50;
 const TRANSCRIPT_TIMEOUT_MS = 10_000;
 /** Mirrors the TUI guest's WELCOME_TIMEOUT_MS: a host that never answers hello ends the join. */
@@ -130,6 +155,36 @@ interface PendingTranscript {
 	timer: Timer;
 }
 
+interface PendingQuery extends PromiseWithResolvers<CollabQueryResult> {
+	onDelta?: (text: string) => void;
+}
+
+export interface QueryOptions {
+	signal?: AbortSignal;
+	/** Receives the parts a host streams ahead of the result. */
+	onDelta?: (text: string) => void;
+}
+
+/**
+ * The entries on the branch that ends at `leafId`, oldest first; undefined when that leaf is not among them.
+ * Entries before a loaded tail stay out of reach, so the walk ends where the parents do.
+ */
+function branchEntries(entries: readonly SessionEntry[], leafId: string | null): SessionEntry[] | undefined {
+	const byId = new Map<string, SessionEntry>();
+	for (const entry of entries) byId.set(entry.id, entry);
+	if (leafId !== null && !byId.has(leafId)) return undefined;
+	const branch: SessionEntry[] = [];
+	for (let id = leafId; id !== null;) {
+		const entry = byId.get(id);
+		if (!entry) break;
+		// A corrupt parent cycle must not loop.
+		byId.delete(id);
+		branch.push(entry);
+		id = entry.parentId;
+	}
+	return branch.reverse();
+}
+
 export class GuestClient {
 	readonly #socket: CollabSocket;
 	readonly #name: string;
@@ -137,6 +192,8 @@ export class GuestClient {
 	readonly #writeToken: string | undefined;
 	readonly #listeners = new Set<() => void>();
 	readonly #pendingTranscripts = new Map<number, PendingTranscript>();
+	readonly #pendingQueries = new Map<number, PendingQuery>();
+	#queries = false;
 	#reqSeq = 0;
 	#noticeSeq = 0;
 	#everConnected = false;
@@ -150,6 +207,9 @@ export class GuestClient {
 
 	#phase: ConnectionPhase = "connecting";
 	#endedReason: string | null = null;
+	#movedTo: string | null = null;
+	/** Entry the next one follows; undefined on hosts that do not say, whose entries all show. */
+	#leafId: string | null | undefined;
 	#header: SessionHeader | null = null;
 	#entries: SessionEntry[] = [];
 	/**
@@ -174,6 +234,8 @@ export class GuestClient {
 	#readOnly = false;
 	#uiRequest: CollabUiRequest | null = null;
 	#uiRequestQueue: CollabUiRequest[] = [];
+	#commands: readonly CollabCommandInfo[] | null = null;
+	#commandRuns: readonly CommandRun[] = [];
 	#notices: readonly Notice[] = [];
 	/** Undefined between passes; null until a live entry identifies what this pass actually committed. */
 	#compactionRecord: CompactionEntry | IdleCompactionMarkerInfo | null | undefined;
@@ -190,12 +252,17 @@ export class GuestClient {
 	#cancelFrameCommit: (() => void) | null = null;
 
 	/** @throws Error when the link does not parse. */
-	constructor(link: string, displayName: string) {
+	constructor(link: string, displayName: string, options: { awaitRoom?: boolean } = {}) {
 		const parsed = parseCollabLink(link);
 		if ("error" in parsed) throw new Error(parsed.error);
 		this.#name = displayName;
 		this.#writeToken = parsed.writeToken ? encodeBase64Url(parsed.writeToken) : undefined;
-		this.#socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key: importRoomKey(parsed.key) });
+		this.#socket = new CollabSocket({
+			wsUrl: parsed.wsUrl,
+			role: "guest",
+			key: importRoomKey(parsed.key),
+			awaitRoom: options.awaitRoom,
+		});
 		this.#socket.onOpen = () => this.#handleOpen();
 		this.#socket.onFrame = frame => this.#applyFrameSafe(frame);
 		this.#socket.onClose = (reason, willReconnect) => this.#handleClose(reason, willReconnect);
@@ -249,6 +316,40 @@ export class GuestClient {
 		});
 	}
 
+	/** Runs a slash command on the host; its output arrives in `commandRuns`, never in the transcript. */
+	sendCommand(text: string, images?: readonly ImageContent[], options?: { followUp?: boolean }): void {
+		const reqId = ++this.#reqSeq;
+		const run: CommandRun = { reqId, text, output: "", status: "running" };
+		this.#commandRuns = [...this.#commandRuns, run].slice(-MAX_COMMAND_RUNS);
+		this.#socket.send({
+			t: "command",
+			reqId,
+			text,
+			...(images && images.length > 0 ? { images: [...images] } : {}),
+			...(options?.followUp ? { followUp: true } : {}),
+		});
+		this.#commit();
+	}
+
+	dismissCommand(reqId: number): void {
+		this.#commandRuns = this.#commandRuns.filter(run => run.reqId !== reqId);
+		this.#commit();
+	}
+
+	#updateCommand(reqId: number, update: (run: CommandRun) => CommandRun): void {
+		this.#commandRuns = this.#commandRuns.map(run => (run.reqId === reqId ? update(run) : run));
+	}
+
+	/** The host answers a command only on the connection that sent it. */
+	#dropCommands(): void {
+		this.#commands = null;
+		this.#commandRuns = this.#commandRuns.map(run =>
+			run.status === "running"
+				? { ...run, status: "failed", error: "Connection lost; the command may still have run on the host." }
+				: run,
+		);
+	}
+
 	sendUiResponse(reqId: number, value?: CollabUiResponseValue): void {
 		this.#socket.send({ t: "ui-response", reqId, value });
 		if (this.#uiRequest?.reqId === reqId) {
@@ -292,6 +393,39 @@ export class GuestClient {
 		return promise;
 	}
 
+	/**
+	 * Asks the host one question. Rejects with a message to show when the host refuses, is too old to answer, or the
+	 * connection drops first.
+	 */
+	query<K extends CollabQueryKind>(
+		kind: K,
+		request: CollabQueryMap[K]["request"],
+		{ signal, onDelta }: QueryOptions = {},
+	): Promise<CollabQueryMap[K]["result"]> {
+		if (this.#phase !== "live") return Promise.reject(new Error("is unavailable while disconnected"));
+		if (!this.#queries) return Promise.reject(new Error("needs a newer omp on the host"));
+		const reqId = ++this.#reqSeq;
+		const pending: PendingQuery = { ...Promise.withResolvers<CollabQueryResult>(), onDelta };
+		this.#pendingQueries.set(reqId, pending);
+		signal?.addEventListener(
+			"abort",
+			() => {
+				if (!this.#pendingQueries.delete(reqId)) return;
+				this.#socket.send({ t: "query-cancel", reqId });
+				pending.reject(new Error("Stopped."));
+			},
+			{ once: true },
+		);
+		// The kind ties request and result together; TypeScript cannot follow that through the union.
+		this.#socket.send({ t: "query", reqId, query: { kind, ...request } as CollabQuery });
+		return pending.promise as Promise<CollabQueryMap[K]["result"]>;
+	}
+
+	#dropQueries(): void {
+		for (const { reject } of this.#pendingQueries.values()) reject(new Error("was interrupted by a lost connection"));
+		this.#pendingQueries.clear();
+	}
+
 	/** Fetch exactly the preceding bounded page using the transcript request path. */
 	loadEarlier = (): void => {
 		if (this.#phase !== "live" || this.#historyStart === 0 || this.#pendingHistory) return;
@@ -332,7 +466,11 @@ export class GuestClient {
 			proto: COLLAB_PROTO,
 			name: this.#name,
 			writeToken: this.#writeToken,
-			capabilities: { tail: true, compression: typeof DecompressionStream === "function" ? ["deflate"] : undefined },
+			capabilities: {
+				tail: true,
+				compression: typeof DecompressionStream === "function" ? ["deflate"] : undefined,
+				commands: true,
+			},
 		});
 	}
 
@@ -358,6 +496,8 @@ export class GuestClient {
 		this.#clearSnapshotProgressTimer();
 		this.#pendingSnapshot = null;
 		this.#clearUiRequests();
+		this.#dropCommands();
+		this.#dropQueries();
 		this.#phase = "reconnecting";
 		this.#sendHello();
 		this.#armRejoinTimer();
@@ -381,6 +521,8 @@ export class GuestClient {
 		if (willReconnect) {
 			// The reopened socket's hello arms its own timer.
 			if (this.#welcomed) this.#clearWelcomeTimer();
+			this.#dropCommands();
+			this.#dropQueries();
 			this.#phase = "reconnecting";
 			// The next welcome restarts the snapshot; drop the partial one.
 			this.#pendingSnapshot = null;
@@ -404,6 +546,8 @@ export class GuestClient {
 		}
 		this.#pendingTranscripts.clear();
 		this.#clearUiRequests();
+		this.#dropCommands();
+		this.#dropQueries();
 		this.#commit();
 		this.#socket.close();
 	}
@@ -471,6 +615,7 @@ export class GuestClient {
 					this.#pendingSnapshot = { entries: [], live: [], total: frame.entryCount - this.#historyStart };
 				}
 				this.#state = frame.state;
+				this.#leafId = frame.state.leafId;
 				this.#agents = agents;
 				this.#stream = null;
 				this.#streamDone = false;
@@ -481,6 +626,7 @@ export class GuestClient {
 				this.#working = working;
 				this.#compactionRecord = undefined;
 				this.#readOnly = frame.readOnly === true;
+				this.#queries = frame.queries === true;
 				this.#clearUiRequests();
 				this.#welcomed = true;
 				this.#clearWelcomeTimer();
@@ -509,10 +655,10 @@ export class GuestClient {
 				}
 				this.#entries = pending.entries;
 				this.#entries.push(...pending.live);
-				this.#publishedEntries = [...this.#entries];
 				this.#pendingSnapshot = null;
 				this.#clearSnapshotProgressTimer();
 				this.#phase = "live";
+				this.#publishBranch();
 				break;
 			}
 			case "entry":
@@ -534,18 +680,17 @@ export class GuestClient {
 					this.#stream = null;
 					this.#streamDone = false;
 				}
-				if (this.#pendingSnapshot !== null) {
-					this.#pendingSnapshot.live.push(frame.entry);
-					break;
-				}
-				this.#entries.push(frame.entry);
-				this.#publishedEntries = [...this.#entries];
+				this.#appendEntry(frame.entry);
 				break;
 			case "event":
 				this.#applyEvent(frame.event);
 				break;
 			case "state":
 				this.#state = frame.state;
+				if (frame.state.leafId !== this.#leafId) {
+					this.#leafId = frame.state.leafId;
+					this.#publishBranch();
+				}
 				// Host state is authoritative for liveness in both directions: the
 				// payload is built at fire time, so `isStreaming` is never stale.
 				// This covers a connected guest that misses the discrete `agent_start`
@@ -600,7 +745,7 @@ export class GuestClient {
 					} else {
 						this.#historyStart = page.start;
 						this.#entries = [...page.entries, ...this.#entries];
-						this.#publishedEntries = [...this.#entries];
+						this.#publishBranch();
 					}
 					break;
 				}
@@ -616,7 +761,35 @@ export class GuestClient {
 				}
 				break;
 			}
+			case "query-delta":
+				this.#pendingQueries.get(frame.reqId)?.onDelta?.(frame.text);
+				return;
+			case "query-result": {
+				const pending = this.#pendingQueries.get(frame.reqId);
+				this.#pendingQueries.delete(frame.reqId);
+				if (frame.result !== undefined) pending?.resolve(frame.result);
+				else pending?.reject(new Error(frame.error ?? "the host sent no answer"));
+				return; // answers go to their caller, not into the snapshot
+			}
+			case "commands":
+				this.#commands = frame.commands;
+				break;
+			case "command-output":
+				this.#updateCommand(frame.reqId, run => ({
+					...run,
+					output: run.output ? `${run.output}\n\n${frame.text}` : frame.text,
+					warned: run.warned || frame.level === "warning",
+				}));
+				break;
+			case "command-end":
+				this.#updateCommand(frame.reqId, run => ({
+					...run,
+					status: frame.error !== undefined ? "failed" : run.warned ? "warned" : "done",
+					error: frame.error,
+				}));
+				break;
 			case "bye":
+				if (this.#phase !== "ended") this.#movedTo = frame.next ?? null;
 				this.#end(frame.reason);
 				return; // #end already committed
 			case "error":
@@ -680,6 +853,28 @@ export class GuestClient {
 		this.#progress = prune(this.#progress);
 		this.#lifecycle = prune(this.#lifecycle);
 		this.#unlistedBusIds = unlisted;
+	}
+
+	#appendEntry(entry: SessionEntry): void {
+		const leafId = this.#leafId;
+		// An entry that names an active leaf was filed beside the conversation, which stays where it is.
+		if (leafId !== undefined) this.#leafId = "activeLeafId" in entry ? leafId : entry.id;
+		if (this.#pendingSnapshot !== null) {
+			this.#pendingSnapshot.live.push(entry);
+			return;
+		}
+		this.#entries.push(entry);
+		if (leafId === undefined || entry.parentId === leafId)
+			this.#publishedEntries = [...this.#publishedEntries, entry];
+		else if (this.#leafId !== leafId) this.#publishBranch();
+	}
+
+	/** Shows the branch the host is on; a leaf before the loaded tail is fetched first. */
+	#publishBranch(): void {
+		if (this.#pendingSnapshot !== null) return;
+		const branch = this.#leafId === undefined ? undefined : branchEntries(this.#entries, this.#leafId);
+		this.#publishedEntries = branch ?? [...this.#entries];
+		if (!branch && this.#leafId !== undefined && this.#historyStart > 0) this.loadEarlier();
 	}
 
 	#applyEvent(event: Extract<HostFrame, { t: "event" }>["event"]): void {
@@ -778,6 +973,7 @@ export class GuestClient {
 		return {
 			phase: this.#phase,
 			endedReason: this.#endedReason,
+			movedTo: this.#movedTo,
 			header: this.#header,
 			// Publish the cached array: identical reference until an
 			// entry-mutating frame replaces it, so non-entry frames
@@ -794,6 +990,9 @@ export class GuestClient {
 			working: this.#working,
 			readOnly: this.#readOnly,
 			uiRequest: this.#uiRequest,
+			commands: this.#commands,
+			panels: this.#queries && !this.#readOnly,
+			commandRuns: this.#commandRuns,
 			notices: this.#notices,
 			history: { remaining: this.#historyStart, loading: this.#pendingHistory !== null, error: this.#historyError },
 			loading: this.#pendingSnapshot && {

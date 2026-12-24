@@ -9,6 +9,8 @@
  * A session change stops the current room — withdrawing its registry entry
  * and telling guests goodbye — before a replacement room for the new session
  * is started, so a card that names generation N can never reach session N+1.
+ * Guests who may drive the session are told the replacement's link and follow it
+ * there, whatever the policy; view-only guests need a new link.
  */
 import { randomBytes } from "node:crypto";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -16,7 +18,14 @@ import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import type { InteractiveModeContext } from "../modes/types";
 import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
-import { CollabHost, CollabHostStoppedError, CollabRelayUnavailableError } from "./host";
+import {
+	CollabHost,
+	CollabHostStoppedError,
+	CollabRelayUnavailableError,
+	type CollabRoomSecrets,
+	createRoomSecrets,
+} from "./host";
+import { formatCollabLink } from "./protocol";
 import type { CollabAccess } from "./registry";
 
 import { cfgCollabAutoStart, cfgCollabRelayUrl, cfgCollabWebUrl } from "./settings";
@@ -33,6 +42,17 @@ const RELAUNCH_BACKOFF_BASE_MS = 1_000;
 const RELAUNCH_BACKOFF_MAX_MS = 60_000;
 /** A relaunch cause this long after the previous one counts as healthy and resets the backoff. */
 const RELAUNCH_BACKOFF_RESET_MS = 5 * 60_000;
+
+/** Guests told about a room give up on it sooner than this. */
+const HANDOFF_TTL_MS = 60_000;
+
+/** The room writable guests of a replaced one were sent to. */
+interface CollabHandoff {
+	readonly room: CollabRoomSecrets;
+	readonly relayUrl: string;
+	readonly access: CollabAccess;
+	readonly expiresAt: number;
+}
 
 export interface CollabStartOptions {
 	/** Highest access the registry may hand out for the new room. */
@@ -64,6 +84,8 @@ export class CollabController {
 	#relaunchStreak = 0;
 	#lastRelaunchCauseAt: number | undefined;
 	#relaunchTimer: Timer | undefined;
+	/** Kept until a guest joins that room, so a launch that fails or is overtaken still opens the promised one. */
+	#handoff: CollabHandoff | undefined;
 
 	constructor(ctx: InteractiveModeContext) {
 		this.#ctx = ctx;
@@ -184,12 +206,13 @@ export class CollabController {
 	/** Cancel pending launches and stop the current room, including a stop already in flight. */
 	async stop(reason: string): Promise<void> {
 		this.#stopEpoch++;
+		this.#handoff = undefined;
 		if (this.#host) await this.#stopHost(this.#host, reason);
 	}
 
-	async #stopHost(host: CollabHost, reason: string): Promise<void> {
+	async #stopHost(host: CollabHost, reason: string, next?: string): Promise<void> {
 		try {
-			await host.stop(reason);
+			await host.stop(reason, next);
 		} finally {
 			// A completed teardown may reject on its final UI update. Do not
 			// make every later operation await that same cached rejection.
@@ -234,7 +257,12 @@ export class CollabController {
 	 * can be retained. During a session transition, wait for its final identity
 	 * and state first. Connect only after the previous room is fully gone.
 	 */
-	async #launch(access: CollabAccess, stopEpoch: number, relay?: string): Promise<CollabHost> {
+	async #launch(
+		access: CollabAccess,
+		stopEpoch: number,
+		relay?: string,
+		room?: CollabRoomSecrets,
+	): Promise<CollabHost> {
 		if (this.#shutdown) throw new CollabHostStoppedError("collab controller shut down");
 		if (stopEpoch !== this.#stopEpoch) throw new CollabHostStoppedError("collab controller stopped");
 		// Identity cleanup callbacks can precede awaited hooks and message replacement.
@@ -265,7 +293,7 @@ export class CollabController {
 			// A previous room may still be withdrawing subscriptions and registry
 			// state after a fatal close. Finish that before installing new taps.
 			if (previous) await this.#stopHost(previous, "replaced");
-			await host.start(relayUrl, webUrl);
+			await host.start(relayUrl, webUrl, room);
 		} catch (err) {
 			if (this.#host === host) this.#host = undefined;
 			if (this.#ctx.collabHost === host) this.#ctx.collabHost = undefined;
@@ -286,9 +314,9 @@ export class CollabController {
 	 * relaunch backoff; any other failure waits for the next session change or
 	 * `/collab`.
 	 */
-	async #launchReporting(access: CollabAccess, stopEpoch: number): Promise<void> {
+	async #launchReporting(access: CollabAccess, stopEpoch: number, handoff?: CollabHandoff): Promise<void> {
 		try {
-			await this.#launch(access, stopEpoch);
+			await this.#launch(access, stopEpoch, handoff?.relayUrl, handoff?.room);
 		} catch (err) {
 			this.#reportFailure(err);
 			if (!this.#shutdown && err instanceof CollabRelayUnavailableError) this.#scheduleRelaunch(stopEpoch);
@@ -313,9 +341,24 @@ export class CollabController {
 	#onSessionChanged(): void {
 		const previous = this.#host;
 		if (this.host) return;
+		const next = previous && !previous.ending ? this.#handOff(previous) : undefined;
 		// Stop synchronously so a room still connecting is aborted now rather than
 		// after the queued start settles; the chain then waits for that stop.
-		this.#reapplyAutoStart(previous && this.#stopHost(previous, SESSION_SWITCH_REASON));
+		this.#reapplyAutoStart(previous && this.#stopHost(previous, SESSION_SWITCH_REASON, next));
+	}
+
+	/** @returns the link `previous`'s writable guests are sent to, if it has any. */
+	#handOff(previous: CollabHost): string | undefined {
+		if (!previous.hasWriter) {
+			// Links of a room someone joined may be held by view-only guests: never reopen it. One nobody
+			// reached yet is still the room the guests of an earlier switch are looking for.
+			if (previous.joined) this.#handoff = undefined;
+			return undefined;
+		}
+		const room = createRoomSecrets();
+		const { relayUrl, access } = previous;
+		this.#handoff = { room, relayUrl, access, expiresAt: Date.now() + HANDOFF_TTL_MS };
+		return formatCollabLink(relayUrl, room.roomId, room.rawKey, room.writeToken);
 	}
 
 	/**
@@ -363,8 +406,9 @@ export class CollabController {
 			.then(async () => {
 				await stopping;
 				if (this.#shutdown || stopEpoch !== this.#stopEpoch || this.host || this.#ctx.collabGuest) return;
-				const access = this.autoStartMode;
-				if (access !== "off") await this.#launchReporting(access, stopEpoch);
+				if (this.#handoff && this.#handoff.expiresAt <= Date.now()) this.#handoff = undefined;
+				const access = this.#handoff?.access ?? this.autoStartMode;
+				if (access !== "off") await this.#launchReporting(access, stopEpoch, this.#handoff);
 			})
 			.catch(err => this.#reportFailure(err));
 	}

@@ -1,19 +1,26 @@
+import type { ImageContent } from "@oh-my-pi/pi-wire";
 import type { ReactNode } from "react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AgentDrawer } from "./components/agents/AgentDrawer";
 import { AgentsPanel } from "./components/agents/AgentsPanel";
 import { Banners } from "./components/shell/Banners";
-import { Composer } from "./components/shell/Composer";
+import { CommandRuns } from "./components/shell/CommandRuns";
+import { PanelHost } from "./components/panels/PanelHost";
+import { Composer, type ComposerDraft } from "./components/shell/Composer";
 import { ConnectScreen } from "./components/shell/ConnectScreen";
 import { HeaderBar } from "./components/shell/HeaderBar";
 import { Toasts } from "./components/shell/Toasts";
 import { Transcript } from "./components/transcript/Transcript";
 import { GuestClient } from "./lib/client";
+import type { OpenPanel } from "./lib/panels";
 import { useGuestSnapshot } from "./lib/use-guest";
+import { setHostImageLoader } from "./rich/embeds";
 import type { ToolRenderHost } from "./tool-render";
 import "./components/shell/shell.css";
 
 const NAME_KEY = "omp.collab.name";
+/** Widths at which shell.css draws the agents rail over the panel instead of beside it. */
+const RAIL_OVERLAY = "(max-width: 900px)";
 
 interface Creds {
 	link: string;
@@ -41,22 +48,28 @@ export function App(): ReactNode {
 	const [connectError, setConnectError] = useState<string | null>(null);
 	const credsRef = useRef<Creds | null>(null);
 
-	const connect = useCallback((link: string, name: string): void => {
+	const connect = useCallback((link: string, name: string, moved = false): void => {
 		let next: GuestClient;
 		try {
-			next = new GuestClient(link, name);
+			next = new GuestClient(link, name, { awaitRoom: moved });
 		} catch (err) {
 			setConnectError(err instanceof Error ? err.message : String(err));
 			return;
 		}
 		next.connect();
+		setHostImageLoader(async src => {
+			const { data, mimeType } = await next.query("image", { src });
+			return `data:${mimeType};base64,${data}`;
+		});
 		try {
 			localStorage.setItem(NAME_KEY, name);
 		} catch {
 			// storage unavailable (private mode) — non-fatal
 		}
 		credsRef.current = { link, name };
-		window.location.hash = link;
+		// The room this guest was moved from is gone; Back must not lead there.
+		if (moved) history.replaceState(null, "", `#${link}`);
+		else window.location.hash = link;
 		setConnectError(null);
 		setClient(prev => {
 			prev?.close();
@@ -76,6 +89,8 @@ export function App(): ReactNode {
 		const creds = credsRef.current;
 		if (creds) connect(creds.link, creds.name);
 	}, [connect]);
+
+	const follow = useCallback((link: string): void => connect(link, storedName(), true), [connect]);
 
 	// Visual Viewport: adjust app height to fit screen space when mobile keyboard opens.
 	useEffect(() => {
@@ -110,20 +125,33 @@ export function App(): ReactNode {
 	if (!client) {
 		return <ConnectScreen defaultName={storedName()} error={connectError} onConnect={connect} />;
 	}
-	return <Session client={client} onLeave={leave} onRejoin={rejoin} />;
+	return <Session client={client} onLeave={leave} onRejoin={rejoin} onMoved={follow} />;
 }
 
 interface SessionProps {
 	client: GuestClient;
 	onLeave(): void;
 	onRejoin(): void;
+	/** The host switched sessions and carries this guest on in another room. */
+	onMoved(link: string): void;
 }
 
-function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
+function Session({ client, onLeave, onRejoin, onMoved }: SessionProps): ReactNode {
 	const snap = useGuestSnapshot(client);
 	const [railOpen, setRailOpen] = useState(false);
 	const [selectedId, setSelectedId] = useState<string | null>(null);
 	const autoOpenedRef = useRef(false);
+	const [panel, setPanel] = useState<OpenPanel | null>(null);
+	const [draft, setDraft] = useState<ComposerDraft | null>(null);
+	const closePanel = useCallback(() => setPanel(null), []);
+	const takeDraft = useCallback((text: string, images: readonly ImageContent[]) => setDraft({ text, images }), []);
+	const { movedTo } = snap;
+	useEffect(() => {
+		if (!movedTo) return;
+		setPanel(null);
+		setSelectedId(null);
+		onMoved(movedTo);
+	}, [movedTo, onMoved]);
 
 	const subCount = useMemo(() => snap.agents.filter(a => a.kind === "sub").length, [snap.agents]);
 
@@ -143,13 +171,15 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 	useEffect(() => {
 		if (subCount > 0 && !autoOpenedRef.current) {
 			autoOpenedRef.current = true;
-			setRailOpen(true);
+			// On a phone the rail covers the composer, so only the user opens it there.
+			if (!window.matchMedia(RAIL_OVERLAY).matches) setRailOpen(true);
 		}
 	}, [subCount]);
 
-	const title = snap.header?.title ?? snap.state?.sessionName ?? "session";
+	const title = snap.state?.sessionName ?? snap.header?.title ?? "session";
 	useEffect(() => {
-		document.title = `${title} · omp collab`;
+		// The browser draws its tab titles without web fonts: drop icon-font characters there.
+		document.title = `${title.replace(/\p{Co}/gu, "").trim()} · omp collab`;
 	}, [title]);
 
 	const drawerAgent = selectedId != null ? snap.agents.find(a => a.id === selectedId) : undefined;
@@ -160,6 +190,9 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 		<div className="sh-app">
 			<div className="sh-ambient" />
 			<HeaderBar
+				client={client}
+				panels={snap.panels && snap.phase === "live"}
+				onOpenPanel={setPanel}
 				header={snap.header}
 				state={snap.state}
 				phase={snap.phase}
@@ -184,6 +217,7 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 							onLoadEarlier={client.loadEarlier}
 						/>
 					</div>
+					<CommandRuns client={client} runs={snap.commandRuns} />
 					<Composer
 						client={client}
 						phase={snap.phase}
@@ -191,6 +225,9 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 						uiRequest={snap.uiRequest}
 						working={snap.working}
 						queuedMessageCount={snap.state?.queuedMessageCount ?? 0}
+						commands={snap.commands}
+						onOpenPanel={snap.panels ? setPanel : undefined}
+						draft={draft}
 					/>
 				</section>
 				{railOpen && (
@@ -222,8 +259,11 @@ function Session({ client, onLeave, onRejoin }: SessionProps): ReactNode {
 					/>
 				</>
 			)}
+			{panel && (
+				<PanelHost panel={panel} client={client} state={snap.state} onDraft={takeDraft} onClose={closePanel} />
+			)}
 			<Banners
-				phase={snap.phase}
+				phase={movedTo ? "connecting" : snap.phase}
 				endedReason={snap.endedReason}
 				loading={snap.loading}
 				onRejoin={onRejoin}

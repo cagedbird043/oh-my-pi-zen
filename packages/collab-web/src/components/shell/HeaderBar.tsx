@@ -1,10 +1,12 @@
 import type { SessionHeader, SessionState } from "@oh-my-pi/pi-wire";
-import { LogOut, PanelRight } from "lucide-react";
+import { PanelRight } from "lucide-react";
 import type { ReactNode } from "react";
 import { memo } from "react";
-import type { ConnectionPhase } from "../../lib/client";
+import type { ConnectionPhase, GuestClient } from "../../lib/client";
 import { fmtPercent, shortenPath } from "../../lib/format";
+import type { OpenPanel } from "../../lib/panels";
 import { OmpMark } from "./OmpMark";
+import { SessionMenu } from "./SessionMenu";
 import { ThemeToggle } from "./ThemeToggle";
 
 const PHASE_LABEL: Record<ConnectionPhase, string> = {
@@ -16,6 +18,10 @@ const PHASE_LABEL: Record<ConnectionPhase, string> = {
 };
 
 export interface HeaderBarProps {
+	client: GuestClient;
+	/** This guest may change the host's model, session and settings. */
+	panels: boolean;
+	onOpenPanel(panel: OpenPanel): void;
 	header: SessionHeader | null;
 	state: SessionState | null;
 	phase: ConnectionPhase;
@@ -28,6 +34,9 @@ export interface HeaderBarProps {
 
 /** Memoized on its snapshot fields, so streaming frames that leave them untouched skip it. */
 export const HeaderBar = memo(function HeaderBar({
+	client,
+	panels,
+	onOpenPanel,
 	header,
 	state,
 	phase,
@@ -37,7 +46,7 @@ export const HeaderBar = memo(function HeaderBar({
 	onToggleRail,
 	onLeave,
 }: HeaderBarProps): ReactNode {
-	const title = header?.title ?? state?.sessionName ?? "session";
+	const title = state?.sessionName ?? header?.title ?? "session";
 	const usage = state?.contextUsage;
 	let pct: number | null = null;
 	if (usage) {
@@ -74,18 +83,31 @@ export const HeaderBar = memo(function HeaderBar({
 						read-only
 					</span>
 				)}
-				{state?.model && <span className="sh-chip sh-chip-meta">{state.model.name}</span>}
-				{state?.thinkingLevel && <span className="sh-chip sh-chip-meta">{state.thinkingLevel}</span>}
+				{state?.model && (
+					<button
+						type="button"
+						className="sh-chip sh-chip-meta"
+						disabled={!panels}
+						onClick={() => onOpenPanel({ kind: "model" })}
+						title={panels ? "switch model or reasoning effort" : "model"}
+					>
+						{state.model.name}
+						{state.thinkingLevel && <span className="sh-chip-effort">{state.thinkingLevel}</span>}
+					</button>
+				)}
 				{pct != null && (
-					<span
+					<button
+						type="button"
 						className={pct > 80 ? "sh-gauge sh-gauge-warn" : "sh-gauge"}
-						title={`context · ${fmtPercent(pct)}`}
+						disabled={!panels || state?.isCompacting}
+						onClick={() => client.sendCommand("/compact")}
+						title={`context · ${fmtPercent(pct)}${panels ? " · click to compact" : ""}`}
 					>
 						<span className="sh-gauge-track">
 							<span className="sh-gauge-fill" style={{ width: `${Math.min(100, Math.max(0, pct))}%` }} />
 						</span>
-						<span className="sh-gauge-pct">{fmtPercent(pct)}</span>
-					</span>
+						<span className="sh-gauge-pct">{state?.isCompacting ? "compacting…" : fmtPercent(pct)}</span>
+					</button>
 				)}
 				{state && state.participants.length > 0 && (
 					<span className="sh-avatars">
@@ -103,16 +125,22 @@ export const HeaderBar = memo(function HeaderBar({
 				<ThemeToggle />
 				<button
 					type="button"
-					className={railOpen ? "sh-btn sh-btn-icon sh-btn-on" : "sh-btn sh-btn-icon"}
+					className={
+						railOpen ? "sh-btn sh-btn-icon sh-btn-on sh-rail-toggle" : "sh-btn sh-btn-icon sh-rail-toggle"
+					}
 					onClick={onToggleRail}
 					title={railOpen ? "hide agents" : "show agents"}
 				>
 					<PanelRight size={14} />
 					{subCount > 0 && <span className="sh-badge">{subCount}</span>}
 				</button>
-				<button type="button" className="sh-btn sh-btn-icon" onClick={onLeave} title="leave session">
-					<LogOut size={14} />
-				</button>
+				<SessionMenu
+					client={client}
+					canCommand={panels}
+					onOpen={onOpenPanel}
+					onToggleRail={onToggleRail}
+					onLeave={onLeave}
+				/>
 			</div>
 		</header>
 	);

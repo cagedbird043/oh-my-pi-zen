@@ -27,6 +27,8 @@ export interface CollabSocketOptions {
 	role: "host" | "guest";
 	/** Room key; a pending import promise is awaited inside the seal/open chains. */
 	key: CryptoKey | PromiseLike<CryptoKey>;
+	/** The host announced this room and opens it shortly: a missing room is retried, not fatal. */
+	awaitRoom?: boolean;
 }
 
 export class CollabSocket {
@@ -63,7 +65,7 @@ export class CollabSocket {
 	connect(): void {
 		if (this.#ws || this.#retry.pending) return;
 		this.#closed = false;
-		this.#retryMissingRoom = false;
+		this.#retryMissingRoom = this.#opts.awaitRoom === true;
 		this.#attempt = 0;
 		this.#openSocket();
 	}

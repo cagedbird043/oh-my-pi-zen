@@ -45,6 +45,7 @@ import {
 import chalk from "@oh-my-pi/pi-utils/chalk";
 
 import { requestSupervisedRestart } from "../cli/restart-supervisor";
+import { reportHostFeedback } from "../collab/command-feedback";
 import type { CollabGuestLink } from "../collab/guest";
 import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
@@ -262,7 +263,7 @@ import { type BtwAsideStage, BtwController, type BtwSpanMessage } from "./contro
 import { CleanseCommandController } from "./controllers/cleanse-command-controller";
 import { CommandController } from "./controllers/command-controller";
 import { EventController } from "./controllers/event-controller";
-import { ExtensionUiController } from "./controllers/extension-ui-controller";
+import { ExtensionUiController, toWireSelectOptions } from "./controllers/extension-ui-controller";
 import { InputController } from "./controllers/input-controller";
 import { LiveCommandController } from "./controllers/live-command-controller";
 import { MCPCommandController } from "./controllers/mcp-command-controller";
@@ -7495,10 +7496,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showStatus(message: string, options?: ShowStatusOptions): void {
+		reportHostFeedback("info", message);
 		this.#uiHelpers.showStatus(message, options);
 	}
 
 	showError(message: string): void {
+		reportHostFeedback("error", message);
 		this.#pendingSubmittedInput = undefined;
 		this.clearOptimisticUserMessage();
 		this.#clearSubmissionRow();
@@ -7517,6 +7520,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showWarning(message: string, options?: { hideWithToolActivity?: boolean }): void {
+		reportHostFeedback("warning", message);
 		this.#uiHelpers.showWarning(message, options);
 	}
 
@@ -8170,6 +8174,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#selectorController.showTreeSelector();
 	}
 
+	rewindForGuest(entryId: string): Promise<{ draft: string; images: ImageContent[] }> {
+		return this.#selectorController.rewindForGuest(entryId);
+	}
+
 	showThinkingSelector(): void {
 		this.#selectorController.showThinkingSelector();
 	}
@@ -8559,7 +8567,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		dialogOptions?: InteractiveSelectorDialogOptions,
 		extra?: { slider?: HookSelectorSlider; kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#extensionUiController.showHookSelector(title, options, dialogOptions, extra);
+		return this.#extensionUiController.mirrorGuestCommand(
+			{ kind: "select", title, options: toWireSelectOptions(options), initialIndex: dialogOptions?.initialIndex },
+			dialogOptions?.signal,
+			signal => this.#extensionUiController.showHookSelector(title, options, { ...dialogOptions, signal }, extra),
+		);
 	}
 
 	hideHookSelector(): void {
@@ -8572,7 +8584,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#extensionUiController.showHookInput(title, placeholder, dialogOptions, extra);
+		return this.#extensionUiController.mirrorGuestCommand({ kind: "editor", title }, dialogOptions?.signal, signal =>
+			this.#extensionUiController.showHookInput(title, placeholder, { ...dialogOptions, signal }, extra),
+		);
 	}
 
 	showSecretPastePrompt(question: SecretPasteQuestion): Promise<SecretPasteAnswer | undefined> {
@@ -8593,7 +8607,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		dialogOptions?: ExtensionUIDialogOptions,
 		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#extensionUiController.showHookEditor(title, prefill, dialogOptions, extra);
+		return this.#extensionUiController.mirrorGuestCommand(
+			{ kind: "editor", title, prefill },
+			dialogOptions?.signal,
+			signal => this.#extensionUiController.showHookEditor(title, prefill, { ...dialogOptions, signal }, extra),
+		);
 	}
 
 	hideHookEditor(): void {
