@@ -196,6 +196,9 @@ jobs:
          # Exercise the packed native leaf and CLI without PipeWire/SPA or a desktop.
          - name: Linux no-PipeWire compatibility smoke
            run: bun scripts/zen/native-portability-smoke.ts "$RUNNER_TEMP/zen-publish"
+         # A page that never renders would reach every guest within the hour.
+         - name: Collab web page smoke
+           run: bun scripts/zen/collab-web-smoke.ts "$RUNNER_TEMP/zen-publish"
          # All packages use npm trusted publishing (OIDC).
          - name: Publish zen packages
            run: bun scripts/zen/ci-release-publish.ts "$RUNNER_TEMP/zen-publish"

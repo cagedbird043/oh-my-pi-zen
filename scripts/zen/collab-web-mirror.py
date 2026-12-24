@@ -198,6 +198,9 @@ def update(name, root, relay=False):
                 raise ValueError("package has no dist/index.html")
         for file in [payload, *payload.rglob("*")]:
             file.chmod(0o755 if file.is_dir() or (relay and file.name == "collab-relay") else 0o644)
+            # npm gives every file the same 1985 mtime, and Caddy's ETag is mtime plus size: an index.html
+            # of unchanged length would stay "not modified", keeping browsers on the previous release.
+            os.utime(file, None)
         destination = releases / version
         if destination.exists():
             if destination.is_symlink():
