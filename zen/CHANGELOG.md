@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [19.8.15-zen.1] - 2026-12-28
+
+### Changed
+
+- 跟进上游 19.8.15。支持向兼容模型发送视频、转录音视频片段，`/btw` 旁问可以搜索代码和网页。
+  Updated to upstream 19.8.15. Send video to compatible models, transcribe audio and video clips, and search code and the web from `/btw`.
+- `/reload` 可热更新扩展和自定义工具。`/extended-context` 只影响当前会话，长期默认值请在 `/settings` 中设置。
+  `/reload` refreshes extensions and custom tools in place. `/extended-context` now applies only to the current session; set the default in `/settings`.
+
+### Fixed
+
+- 大会话压缩保存和长时间运行的 Bash 循环不再拖慢输入。压缩后保留已回答的表单，避免重复提问。
+  Saving large compacted sessions and long-running Bash loops no longer slow typing. Answered forms survive compaction so you aren't asked again.
+
 ## [19.8.14-zen.1] - 2026-12-24
 
 ### Added
