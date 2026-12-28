@@ -569,6 +569,11 @@ function isCompatiblePreSentinelNativeAddon(bindings, diskHasExpectedStamp) {
 	);
 }
 
+// Zen ships the upstream Apple Silicon binary unchanged to preserve its Developer ID signature.
+function expectedAddonVersion({ platformTag, packageVersion }) {
+	return platformTag === "darwin-arm64" ? packageVersion.replace(/-zen\.\d+$/, "") : packageVersion;
+}
+
 export function validateLoadedBindings(ctx, bindings, candidate) {
 	// In workspace dev (running out of `packages/natives/native/` rather than a
 	// `node_modules` install or a compiled bundle) the local `.node` only gains
@@ -580,7 +585,8 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	// reports the addon, both releases, and the rebuild command.
 	if (ctx.isWorkspaceLoad) return;
 	const residentVersion = bindingsReleaseVersion(bindings);
-	if (residentVersion === ctx.packageVersion) return;
+	const expected = expectedAddonVersion(ctx);
+	if (residentVersion === expected) return;
 
 	// The bindings report another release (or none). Distinguish two failure
 	// modes by what the file on disk carries:
@@ -597,7 +603,7 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	// simply reload stale disk.
 	let diskHasExpectedStamp = false;
 	try {
-		diskHasExpectedStamp = containsVersionStamp(fs.readFileSync(candidate), ctx.packageVersion);
+		diskHasExpectedStamp = containsVersionStamp(fs.readFileSync(candidate), expected);
 	} catch {
 		// The successful require above normally guarantees readability. If the
 		// file disappears concurrently, retain the safe reinstall diagnosis.
@@ -613,7 +619,7 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	}
 	throw new Error(
 		`Loaded ${candidate} but it reports ${residentVersion ? `@oh-my-pi/pi-natives@${residentVersion}` : "no release version"}, ` +
-			`not the @${ctx.packageVersion} this loader expects. The .node file on disk is from a different ` +
+			`not the @${expected} this loader expects. The .node file on disk is from a different ` +
 			"release than this loader — reinstall to re-sync.",
 	);
 }
@@ -630,7 +636,7 @@ let loadedAddon = null;
  * release the file came from, and the release this tree expects.
  * @param {Record<string, unknown>} bindings
  * @param {string} candidate
- * @param {{ packageVersion: string }} ctx
+ * @param {{ packageVersion: string; platformTag: string }} ctx
  */
 function describeLoadedAddon(bindings, candidate, ctx) {
 	const version = bindingsReleaseVersion(bindings);
@@ -638,7 +644,7 @@ function describeLoadedAddon(bindings, candidate, ctx) {
 		path: candidate,
 		version,
 		packageVersion: ctx.packageVersion,
-		stale: version !== ctx.packageVersion,
+		stale: version !== expectedAddonVersion(ctx),
 	};
 }
 

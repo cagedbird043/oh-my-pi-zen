@@ -8,6 +8,7 @@ import { buildExportViewer } from "../../packages/collab-web/scripts/build-expor
 import { packages, prepareNativeCorePackage, rewriteManifest, stageLegalPayloads } from "../ci-release-publish";
 import { fixEmitExtensions } from "../fix-emit-extensions";
 import { generateNpmPackages } from "../../packages/natives/scripts/gen-npm-packages";
+import { containsVersionStamp } from "../../packages/natives/native/version-sentinel.js";
 import { stageCollabRelay } from "./collab-relay";
 import { stageCollabWeb } from "./collab-web";
 import {
@@ -194,6 +195,12 @@ async function prepare(): Promise<void> {
 	}
 	await transformTree(destination, version);
 	for (const tag of nativeTags) {
+		// Rewriting even the stamp would invalidate upstream's Developer ID signature.
+		if (tag === "darwin-arm64") {
+			const bytes = await fs.readFile(path.join(stagedNative, nativeFilename(tag)));
+			if (!containsVersionStamp(bytes, upstream)) throw new Error(`Expected signed ${tag} addon for ${upstream}`);
+			continue;
+		}
 		await $`bun scripts/stamp-native-version.ts ${path.join(stagedNative, nativeFilename(tag))} --version ${version}`.cwd(
 			destination,
 		);

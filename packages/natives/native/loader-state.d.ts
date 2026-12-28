@@ -134,6 +134,7 @@ export function resolveRuntimeCandidates(input: ResolveRuntimeCandidatesInput): 
 export interface ValidateLoadedBindingsContext {
 	isWorkspaceLoad: boolean;
 	packageVersion: string;
+	platformTag?: string;
 }
 
 export function validateLoadedBindings(

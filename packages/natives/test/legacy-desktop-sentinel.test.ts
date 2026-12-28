@@ -33,6 +33,17 @@ async function validate(
 	}
 }
 
+it("requires the exact upstream stamp only for Zen's signed Apple Silicon addon", async () => {
+	const candidate = path.join(tempDir("pi-natives-zen-"), "pi_natives.darwin-arm64.node");
+	await Bun.write(candidate, stamped("19.8.15"));
+	const mac = { ...ctxFor("19.8.15-zen.1"), platformTag: "darwin-arm64" };
+	validateLoadedBindings(mac, reporting("19.8.15"), candidate);
+	expect(() => validateLoadedBindings(mac, reporting("19.8.14"), candidate)).toThrow("restart omp");
+	expect(() =>
+		validateLoadedBindings({ ...mac, platformTag: "linux-arm64" }, reporting("19.8.15"), candidate),
+	).toThrow("reinstall to re-sync");
+});
+
 describe("legacy native addon loading", () => {
 	it("accepts a compatible pre-sentinel addon from disk", async () => {
 		expect(await validate("17.2.8", legacy, "legacy native addon")).toBeUndefined();
