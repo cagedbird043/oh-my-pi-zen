@@ -37,7 +37,7 @@
 - 版本号 `X.Y.Z-zen.N`：`X.Y.Z` 是所基于的 upstream tag；同一 tag 上重新发布递增 `N`，跟进新 tag 从 `zen.1` 重计。
 - 发布到 npm 的 `@oh-my-pi-zen/*`：所有 `@oh-my-pi/*` 子包改名后全量发布；zen 包之间的依赖写死精确版本，
   不用 `^`/`>=` 等范围（预发布版本不满足范围）；发布显式使用 `--tag latest`。
-- natives 发布 `linux-x64`、`win32-x64`、`android-arm64`（NDK r30、API 28；最低 Android 9）、`darwin-arm64` 和 `linux-arm64`。后两者复用官方同版本的 `.node`。Windows x64 addon 由 GitHub 托管的 `windows-2025` runner 编译，所有 addon 在暂存时盖章为同一 Zen 版本。Android 不提供桌面操作与系统剪贴板。
+- natives 发布 `linux-x64`、`win32-x64`、`android-arm64`（NDK r30、API 28；最低 Android 9）、`darwin-arm64` 和 `linux-arm64`。后两者复用官方同版本的 `.node`。Windows x64 addon 由 GitHub 托管的 `windows-2025` runner 编译。`darwin-arm64` 保留官方 Developer ID 签名和上游版本戳，暂存与加载均核对上游版本；其他 addon 在暂存时盖章为同一 Zen 版本。Android 不提供桌面操作与系统剪贴板。
 - Linux 的 PipeWire 运行库按需加载，缺库不得阻断普通 CLI；发布前运行 `bun scripts/zen/native-portability-smoke.ts /tmp/zen-publish`，在无 PipeWire/SPA 的隔离容器中验证实际 npm 包的加载、CLI 启动和捕获错误。
 - 安装：`bun install -g @oh-my-pi-zen/pi-coding-agent`。安装前确认目标平台 native leaf 的精确版本已在 `https://registry.npmjs.org` 可获取。若 Bun 曾将尚未可用的 leaf 跳过并记入全局 lockfile，待其可用后先 `bun remove -g @oh-my-pi-zen/pi-coding-agent`，再 `bun add -g @oh-my-pi-zen/pi-coding-agent@<版本>`。
 
