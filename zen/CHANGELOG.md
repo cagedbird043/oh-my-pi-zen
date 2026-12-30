@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [19.9.0-zen.1] - 2026-12-30
+
+### Breaking Changes
+
+- 生图和语音合成改用 eval 中的 `media.image.gen`、`media.image.edit` 和 `media.speech.speak`，需启用 eval。审批规则改用 `media`，配置项 `media.enabled`（默认开启）替代 `generate_image.enabled` 和 `speechgen.enabled`。
+  Image generation and speech now require eval. Use `media.image.gen`, `media.image.edit` and `media.speech.speak`. Update approvals to `media` and replace `generate_image.enabled` and `speechgen.enabled` with `media.enabled` (on by default).
+
+### Changed
+
+- 跟进上游 19.9.0。用 `@media` 调用音视频、图片和 3D 工具。使用图片角色时保留 Zen 的模型回退、透明背景和质量选项，返回文件路径而不把生成图放回模型上下文。
+  Updated to upstream 19.9.0. Use `@media` for audio, video, images and 3D. Image roles retain Zen’s model fallback, transparent backgrounds and quality controls, returning file paths without feeding generated images back into model context.
+- 协作访客和 RPC 客户端可以查看已保存的模型预设及当前选择。`/usage` 区分 Codex 购买的点数和已存的额度重置次数。
+  Collaboration guests and RPC clients can see saved model presets and the active selection. `/usage` distinguishes purchased Codex credits from saved resets.
+
 ## [19.8.15-zen.1] - 2026-12-28
 
 ### Changed
