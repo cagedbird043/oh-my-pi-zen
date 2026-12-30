@@ -27,7 +27,7 @@
 - 平时迭代在栈顶新开提交，不 fixup 进底下的主题提交；已推送的中间状态保留，可以逐个回看和单独撤回。
 - 补丁栈间歇性整理：手动跟进新 upstream tag 时，或用户要求整理时，才在 `git rebase -i <upstream tag>` 里按主题把迭代提交 squash/fixup 进各自的主题提交。
 - fixup 前先确认目标提交：用 `git log -S'<改动涉及的内容>' <upstream tag>..HEAD -- <文件>` 或 `git blame` 找到真正引入那段内容的主题提交；目标提交里还没有该文件时不能 fixup 进去。
-- 整理补丁栈前记录旧 SHA；整理后 `git diff <旧SHA> HEAD` 只能出现有意的改动，并用 `git rebase <upstream tag> -x 'bun check'` 确认每个提交都能单独通过检查。
+- 整理补丁栈前记录旧 SHA；整理后 `git diff <旧SHA> HEAD` 只能出现有意的改动。例行升级只验收最终候选版本，不逐提交跑检查；保留补丁核对、代码审查和发布前的检查、测试、构建与冒烟。
 - 改写过历史的推送一律用带明确旧值的租约：`git push --force-with-lease=zen/main:<旧SHA> origin HEAD:refs/heads/zen/main`；普通追加提交直接快进推送。
 - 计划回馈上游的补丁先随 zen 发布自用；之后的修正同样先在栈顶新开提交，间歇性整理时并回该补丁，用一段时间确认稳定后再整理成上游 PR。
   当前在此状态的：`feat(zen): 流式输出按行定稿…`（对应上游 #13676，含流式高亮漏复位码的 TS 修复）。
